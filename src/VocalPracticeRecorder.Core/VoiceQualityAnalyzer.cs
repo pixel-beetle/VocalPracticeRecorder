@@ -22,7 +22,8 @@ public enum VoiceCharacter
 /// </summary>
 public sealed class VoiceQualityReading
 {
-    public const int MaxHarmonics = 24;
+    /// <summary>Covers down to C2 (65 Hz) all the way past 5.4 kHz so low male notes never truncate the 2.5-4 kHz ring band.</summary>
+    public const int MaxHarmonics = 84;
 
     public static readonly VoiceQualityReading Silent = new()
     {
@@ -48,8 +49,11 @@ public sealed class VoiceQualityReading
     /// <summary>H1 - H2 level difference (dB). Larger positive = thinner/softer; negative = heavier/more pressed.</summary>
     public double H1MinusH2Db { get; init; }
 
-    /// <summary>Linear-regression spectral slope across harmonics H1..2.5 kHz in dB/octave (pitch-invariant glottal tilt).</summary>
+    /// <summary>Low-order harmonic slope across H1..H4 (&lt;= 1.9 kHz) in dB/octave — strictly decoupled from 2.5-4 kHz Twang/Ring.</summary>
     public double HarmonicSlopeDbPerOct { get; init; }
+
+    /// <summary>Total excess energy of low-order body harmonics H2..H4 (&lt;= 1.9 kHz) minus H1 energy (dB). High in M1 chest, low in M2 head.</summary>
+    public double LowBodyVsH1Db { get; init; }
 
     /// <summary>Excess harmonic energy in 2.4-4.2 kHz vs 0-2.2 kHz core (dB, Singing Power / Twang Ring Ratio).</summary>
     public double RingRatioDb { get; init; }
@@ -59,17 +63,17 @@ public sealed class VoiceQualityReading
     /// <summary>0 = very breathy/leaky, 1 = cleanly adducted harmonic tone.</summary>
     public double Purity { get; init; }
 
-    /// <summary>0 = very thin head/falsetto, ~0.55 = balanced mix/modal, 1 = heavy chest / pressed.</summary>
+    /// <summary>0 = thin head/M2 (hollow H2..H4), ~0.55 = balanced chest-mix, 1 = heavy chest / M1 pressed (strong H2..H4).</summary>
     public double Weight { get; init; }
 
-    /// <summary>0 = dark/muffled, 1 = focused 2.5-4 kHz ring / Twang projection.</summary>
+    /// <summary>0 = dark/muffled, 1 = focused 2.5-4 kHz ring / Twang projection (independent of chest weight).</summary>
     public double Ring { get; init; }
 
     // --- Perceptual 4-band sound composition (sum ~= 1 when voiced) ---
 
-    /// <summary>Fundamental / warm chest foundation (&lt; 500 Hz + H1).</summary>
+    /// <summary>Fundamental H1 energy (strong in both head voice and chest voice).</summary>
     public double BandLow { get; init; }
-    /// <summary>Mid vocal body harmonics (500 Hz .. 2.4 kHz).</summary>
+    /// <summary>Harmonic body H2..2.4 kHz (rich in chest/modal voice, hollowed out in chest-less head voice).</summary>
     public double BandMid { get; init; }
     /// <summary>Projection ring / Twang harmonics (2.4 .. 4.5 kHz).</summary>
     public double BandRing { get; init; }
@@ -92,18 +96,18 @@ public sealed class VoiceQualityReading
     {
         VoiceCharacter.Breathy => "气声偏多",
         VoiceCharacter.LightHead => "轻薄头声",
-        VoiceCharacter.BrightLightMix => "亮芯轻混",
-        VoiceCharacter.WarmModal => "温厚偏暖",
-        VoiceCharacter.BalancedRing => "饱满集中",
-        VoiceCharacter.HeavyPressed => "厚重偏紧",
-        VoiceCharacter.BrightPressed => "强闭合偏亮",
+        VoiceCharacter.BrightLightMix => "亮芯头声",
+        VoiceCharacter.WarmModal => "温厚胸混",
+        VoiceCharacter.BalancedRing => "饱满胸混",
+        VoiceCharacter.HeavyPressed => "厚重胸声",
+        VoiceCharacter.BrightPressed => "强胸亮芯",
         _ => "--",
     };
 
     public static VoiceCharacter Classify(double purity, double weight, double ring)
     {
         if (purity < 0.36) return VoiceCharacter.Breathy;
-        if (weight > 0.78) return ring >= 0.45 ? VoiceCharacter.BrightPressed : VoiceCharacter.HeavyPressed;
+        if (weight > 0.74) return ring >= 0.45 ? VoiceCharacter.BrightPressed : VoiceCharacter.HeavyPressed;
         if (weight < 0.36) return ring >= 0.45 ? VoiceCharacter.BrightLightMix : VoiceCharacter.LightHead;
         return ring >= 0.45 ? VoiceCharacter.BalancedRing : VoiceCharacter.WarmModal;
     }
@@ -249,6 +253,8 @@ public sealed class VoiceQualityAnalyzer
         double lowBandPow = 0;
         double midBandPow = 0;
         double ringBandPow = 0;
+        double h1ExcessPow = 0;
+        double lowBodyExcessPow = 0;
 
         for (int h = 1; h <= maxH; h++)
         {
@@ -290,9 +296,23 @@ public sealed class VoiceQualityAnalyzer
             if (freq <= 2200.0) coreHarmPow += excess;
             else if (freq >= 2400.0 && freq <= 4200.0) ringHarmPow += excess;
 
-            if (h == 1 || freq < 500.0) lowBandPow += excess;
-            else if (freq < 2400.0) midBandPow += excess;
-            else if (freq <= 4500.0) ringBandPow += excess;
+            // Separate H1 (fundamental, present in both head and chest) from H2..2.4kHz harmonic body (rich in M1 chest, hollow in M2 head).
+            if (h == 1)
+            {
+                h1ExcessPow = excess;
+                lowBandPow += excess;
+            }
+            else if (freq < 2400.0)
+            {
+                midBandPow += excess;
+                // Strictly low-order chest-body harmonics (H2..H4 up to 1.9 kHz) — never contaminated by 2.4-4.2 kHz Twang/Ring!
+                if (h <= 4 && freq <= 1900.0)
+                    lowBodyExcessPow += excess;
+            }
+            else if (freq <= 4500.0)
+            {
+                ringBandPow += excess;
+            }
         }
 
         // Broadband high-frequency air/aspiration noise above 1.2 kHz (computed from inter-harmonic valleys + 5.6..8.0 kHz).
@@ -329,34 +349,33 @@ public sealed class VoiceQualityAnalyzer
         // 4. Derive raw physical metrics.
         double hnrDb = Math.Clamp(10.0 * Math.Log10((totalHarmExcess + 1e-15) / (totalBandNoise + 1e-15)), -6.0, 42.0);
         double h1MinusH2 = harmDb[0] - harmDb[1];
-        double slopeDbPerOct = ComputeHarmonicSlopeDbPerOct(harmDb, freqs, maxH);
+        double slopeDbPerOct = ComputeLowOrderSlopeDbPerOct(harmDb, freqs, maxH);
+        double lowBodyVsH1Db = Math.Clamp(10.0 * Math.Log10((lowBodyExcessPow + 1e-15) / (h1ExcessPow + 1e-15)), -26.0, 14.0);
         double ringRatioDb = Math.Clamp(10.0 * Math.Log10((ringHarmPow + 1e-15) / (coreHarmPow + 1e-15)), -45.0, 6.0);
 
         // 5. Map raw physical metrics to 0..1 muscle-lever axes.
         // Purity: driven primarily by Comb HNR (stays accurate even for clean 1-harmonic head voice!),
-        // supported by CPP & YIN clarity for multi-harmonic modal voices.
+        // supported by vocal-band CPP & YIN clarity for multi-harmonic modal voices.
         double hnrNorm = Normalize(hnrDb, 5.0, 26.0);
         double cppNorm = Normalize(cppDb, 3.5, 16.0);
         double clarityNorm = Normalize(pitchClarity, 0.72, 0.96);
-        // When only H1 dominates (pure thin head voice), CPP naturally drops because there's no comb of harmonics;
-        // lean on Comb HNR in that regime so clean head voice isn't mislabeled breathy.
-        double cppWeight = slopeDbPerOct < -16.0 ? 0.08 : 0.25;
+        double cppWeight = lowBodyVsH1Db < -11.0 ? 0.08 : 0.25;
         double purity = Math.Clamp(hnrNorm * (0.85 - cppWeight) + cppNorm * cppWeight + clarityNorm * 0.15, 0.0, 1.0);
 
-        // Weight (vocal fold thickness / pressed tendency):
-        // Pitch-invariant harmonic slope (-22 dB/oct thin head .. -2.5 dB/oct heavy/pressed)
-        // blended with H1-H2 (+16 dB thin .. -6 dB pressed).
-        double slopeNorm = Normalize(slopeDbPerOct, -20.0, -2.5);
-        double h1h2Norm = Normalize(-h1MinusH2, -16.0, 6.0);
-        double weight = Math.Clamp(slopeNorm * 0.68 + h1h2Norm * 0.32, 0.0, 1.0);
+        // Weight (M1 chest thickness vs M2 head thinness) — STRICTLY derived from low-order H1..H4 (<= 1.9 kHz)
+        // so bright epilaryngeal Twang (2.5-4 kHz) on a thin head voice NEVER masquerades as chest thickness!
+        double bodyNorm = Normalize(lowBodyVsH1Db, -16.0, 5.5);
+        double slopeNorm = Normalize(slopeDbPerOct, -19.0, -1.5);
+        double h1h2Norm = Normalize(-h1MinusH2, -16.0, 5.0);
+        double weight = Math.Clamp(bodyNorm * 0.48 + slopeNorm * 0.27 + h1h2Norm * 0.25, 0.0, 1.0);
 
-        // Ring (2.4-4.2 kHz epilaryngeal Twang / Singer's Formant projection).
+        // Ring (2.4-4.2 kHz epilaryngeal Twang / Singer's Formant projection — independent of chest weight).
         double ring = Normalize(ringRatioDb, -32.0, -7.0);
 
-        // 6. Perceptual 4-band composition (amplitude-domain / sqrt-power proportions match perceived loudness far better than raw power).
+        // 6. Perceptual 4-band composition: H1 (基) / H2..2.4kHz (体) / 2.4..4.5kHz (芯) / Air noise (气).
         double aLow = Math.Sqrt(Math.Max(0, lowBandPow));
         double aMid = Math.Sqrt(Math.Max(0, midBandPow));
-        double aRing = Math.Sqrt(Math.Max(0, ringBandPow)) * 1.45; // mild perceptual weighting for 2.5-4kHz ear sensitivity
+        double aRing = Math.Sqrt(Math.Max(0, ringBandPow)) * 1.45;
         double aAir = Math.Sqrt(Math.Max(0, airNoisePow)) * 1.35;
         double aSum = aLow + aMid + aRing + aAir;
         if (aSum <= 1e-12) aSum = 1.0;
@@ -371,6 +390,7 @@ public sealed class VoiceQualityAnalyzer
             CppDb = cppDb,
             H1MinusH2Db = h1MinusH2,
             HarmonicSlopeDbPerOct = slopeDbPerOct,
+            LowBodyVsH1Db = lowBodyVsH1Db,
             RingRatioDb = ringRatioDb,
             Purity = purity,
             Weight = weight,
@@ -461,15 +481,15 @@ public sealed class VoiceQualityAnalyzer
         return Math.Clamp(bestProm, 0.0, 35.0);
     }
 
-    private static double ComputeHarmonicSlopeDbPerOct(float[] harmDb, float[] freqs, int count)
+    private static double ComputeLowOrderSlopeDbPerOct(float[] harmDb, float[] freqs, int count)
     {
-        // Fit linear slope of harmonic dB vs log2(harmonic index) across H1..min(2.6 kHz, 8th harmonic).
-        // Gives a pitch-invariant measure of glottal source tilt (thin falsetto ~= -18..-24, balanced ~= -9..-14, pressed ~= -2..-7 dB/oct).
+        // Fit linear slope of harmonic dB vs log2(harmonic index) strictly across H1..H4 (and <= 1.9 kHz).
+        // Keeping this below 2 kHz ensures high-frequency Twang/Ring never pulls the glottal tilt flat on a thin head voice.
         double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
         int n = 0;
-        for (int i = 0; i < count && i < 8; i++)
+        for (int i = 0; i < count && i < 4; i++)
         {
-            if (i >= 2 && freqs[i] > 2600f) break;
+            if (i >= 2 && freqs[i] > 1900f) break;
             double x = Math.Log2(i + 1);
             double y = Math.Max(harmDb[i], -42.0);
             sumX += x;
@@ -481,7 +501,7 @@ public sealed class VoiceQualityAnalyzer
         if (n < 2) return -12.0;
         double denom = n * sumXX - sumX * sumX;
         if (Math.Abs(denom) < 1e-12) return -12.0;
-        return Math.Clamp((n * sumXY - sumX * sumY) / denom, -30.0, 6.0);
+        return Math.Clamp((n * sumXY - sumX * sumY) / denom, -30.0, 8.0);
     }
 
     private static double Normalize(double value, double lo, double hi) =>
@@ -501,7 +521,7 @@ public sealed class VoiceQualitySmoother
 
     private bool _hasState;
     private double _lastVoicedTime = -10;
-    private double _hnrDb, _cppDb, _h1h2, _slope, _ringRatioDb;
+    private double _hnrDb, _cppDb, _h1h2, _slope, _lowBodyVsH1, _ringRatioDb;
     private double _purity, _weight, _ring;
     private double _bandLow, _bandMid, _bandRing, _bandAir;
     private readonly float[] _harmDb = new float[VoiceQualityReading.MaxHarmonics];
@@ -543,6 +563,7 @@ public sealed class VoiceQualitySmoother
             _cppDb = raw.CppDb;
             _h1h2 = raw.H1MinusH2Db;
             _slope = raw.HarmonicSlopeDbPerOct;
+            _lowBodyVsH1 = raw.LowBodyVsH1Db;
             _ringRatioDb = raw.RingRatioDb;
             _purity = raw.Purity;
             _weight = raw.Weight;
@@ -565,6 +586,7 @@ public sealed class VoiceQualitySmoother
             _cppDb = Lerp(_cppDb, raw.CppDb, MetricAlpha);
             _h1h2 = Lerp(_h1h2, raw.H1MinusH2Db, MetricAlpha);
             _slope = Lerp(_slope, raw.HarmonicSlopeDbPerOct, MetricAlpha);
+            _lowBodyVsH1 = Lerp(_lowBodyVsH1, raw.LowBodyVsH1Db, MetricAlpha);
             _ringRatioDb = Lerp(_ringRatioDb, raw.RingRatioDb, MetricAlpha);
             _purity = Lerp(_purity, raw.Purity, MetricAlpha);
             _weight = Lerp(_weight, raw.Weight, MetricAlpha);
@@ -610,6 +632,7 @@ public sealed class VoiceQualitySmoother
             CppDb = _cppDb,
             H1MinusH2Db = _h1h2,
             HarmonicSlopeDbPerOct = _slope,
+            LowBodyVsH1Db = _lowBodyVsH1,
             RingRatioDb = _ringRatioDb,
             Purity = _purity,
             Weight = _weight,

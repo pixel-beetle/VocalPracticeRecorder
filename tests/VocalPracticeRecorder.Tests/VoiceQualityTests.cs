@@ -100,8 +100,55 @@ public sealed class VoiceQualityTests
         Assert.True(qBal.Weight < qPress.Weight - 0.15, $"balanced({qBal.Weight:0.00}) < pressed({qPress.Weight:0.00})");
         Assert.True(qThin.H1MinusH2Db > qBal.H1MinusH2Db && qBal.H1MinusH2Db > qPress.H1MinusH2Db);
         Assert.True(qThin.Weight < 0.35, $"thin Weight={qThin.Weight:0.00}");
-        Assert.InRange(qBal.Weight, 0.36, 0.75);
-        Assert.True(qPress.Weight > 0.78, $"pressed Weight={qPress.Weight:0.00}");
+        Assert.InRange(qBal.Weight, 0.36, 0.74);
+        Assert.True(qPress.Weight > 0.76, $"pressed Weight={qPress.Weight:0.00}");
+    }
+
+    [Fact]
+    public void ChestHeavyVoice_VsBrightChestlessHeadVoice_AreClearlySeparated()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        const double f0 = 392.0; // G4: H1=392, H2=784, H3=1176, H4=1568, H7..H10=2744..3920 Hz
+
+        // Chest-heavy M1 voice: thick H2..H4 body + moderate/bright ring.
+        var chestHeavy = SynthVoice(f0, 0.1, [0.75, 1.00, 0.85, 0.58, 0.32, 0.18, 0.24, 0.28, 0.22, 0.14]);
+        // Bright chest-less M2 head voice: tall H1, hollowed-out H2..H4, strong bright 2.5-4 kHz Twang ring!
+        var brightHead = SynthVoice(f0, 0.1, [1.00, 0.16, 0.10, 0.08, 0.10, 0.18, 0.34, 0.40, 0.32, 0.20]);
+
+        var qChest = analyzer.Analyze(chestHeavy, f0);
+        var qHead = analyzer.Analyze(brightHead, f0);
+
+        Assert.True(qChest.Purity > 0.75 && qHead.Purity > 0.75);
+        Assert.True(qHead.Ring >= 0.65, $"Bright head voice must still register strong Ring, got {qHead.Ring:0.00}");
+        Assert.True(qChest.Weight >= 0.74, $"Chest-heavy voice must register high chest Weight, got {qChest.Weight:0.00}");
+        Assert.True(qHead.Weight <= 0.28, $"Bright chest-less head voice must NOT be fooled into high chest Weight, got {qHead.Weight:0.00}");
+        Assert.True(qChest.Weight - qHead.Weight >= 0.45, $"Chest ({qChest.Weight:0.00}) vs bright head ({qHead.Weight:0.00}) separation too small");
+        Assert.True(qChest.BandMid > qHead.BandMid * 1.8, $"Chest body band ({qChest.BandMid:0.00}) should dwarf chest-less head ({qHead.BandMid:0.00})");
+        Assert.Equal(VoiceCharacter.BrightLightMix, qHead.Character);
+        Assert.NotEqual(qHead.Character, qChest.Character);
+    }
+
+    [Fact]
+    public void LowMaleBassNote_A2AndC3_ExtractsFullSpectrumThrough5kHz()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        const double f0 = 110.0; // A2 -> 3 kHz ring sits around H24..H36 (previously truncated at MaxHarmonics=24!)
+
+        var amps = new double[48];
+        for (int h = 1; h <= amps.Length; h++)
+        {
+            double freq = h * f0;
+            double baseAmp = 1.0 / Math.Pow(h, 1.15);
+            // Add Singer's Formant / Twang cluster around 2.8-3.6 kHz (H25..H33).
+            if (freq >= 2600 && freq <= 3800) baseAmp += 0.12;
+            amps[h - 1] = baseAmp;
+        }
+        var bass = SynthVoice(f0, 0.12, amps);
+        var q = analyzer.Analyze(bass, f0);
+
+        Assert.True(q.HarmonicCount >= 44, $"A2 should extract harmonics all the way to ~5 kHz, got {q.HarmonicCount}");
+        Assert.True(q.HarmonicFreqsHz[^1] >= 4800f, $"Highest harmonic truncated too early: {q.HarmonicFreqsHz[^1]:0} Hz");
+        Assert.True(q.Ring >= 0.55, $"Low bass A2 with 3 kHz ring cluster should detect Ring cleanly, got {q.Ring:0.00}");
     }
 
     [Fact]

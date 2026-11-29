@@ -14,7 +14,7 @@ namespace VocalPracticeRecorder.Views;
 /// </summary>
 public sealed class VoiceQualityControl : FrameworkElement
 {
-    private const double MinDb = -54.0;
+    private const double MinDb = -44.0;
     private const double MaxFreqHz = 5000.0;
     private const double RingLoHz = 2500.0;
     private const double RingHiHz = 4000.0;
@@ -58,6 +58,7 @@ public sealed class VoiceQualityControl : FrameworkElement
     private static readonly Pen GridPen = Freeze(new Pen(Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)), 1));
     private static readonly Pen RingZoneEdgePen = Freeze(new Pen(Freeze(Color.FromArgb(0x36, 0xF5, 0xB7, 0x3B)), 1) { DashStyle = DashStyles.Dash });
     private static readonly Pen NoiseStrokePen = Freeze(new Pen(Freeze(Color.FromArgb(0x70, 0xA0, 0xAC, 0xBE)), 1));
+    private static readonly Pen EnvelopePen = Freeze(new Pen(Freeze(Color.FromArgb(0x72, 0xE6, 0xEE, 0xFA)), 1.25) { LineJoin = PenLineJoin.Round });
 
     // Dynamic theme-synced brushes (updated whenever user edits colors in Settings).
     private SolidColorBrush _vocalBrush = Freeze(ThemeManager.CurrentVocal);
@@ -220,8 +221,8 @@ public sealed class VoiceQualityControl : FrameworkElement
         if (rx1 - rx0 >= ringZoneLabel.Width + 4)
             dc.DrawText(ringZoneLabel, new Point(rx0 + (rx1 - rx0 - ringZoneLabel.Width) * 0.5, plotY + 2));
 
-        // 2. Subtle horizontal dB guides (-15, -30, -45 dB) & vertical kHz guides.
-        foreach (double db in new[] { -15.0, -30.0, -45.0 })
+        // 2. Subtle horizontal dB guides (-12, -24, -36 dB) & vertical kHz guides.
+        foreach (double db in new[] { -12.0, -24.0, -36.0 })
         {
             double gy = DbToY(db);
             dc.DrawLine(GridPen, new Point(plotX, gy), new Point(plotX + plotW, gy));
@@ -278,37 +279,55 @@ public sealed class VoiceQualityControl : FrameworkElement
             dc.DrawGeometry(NoiseAreaBrush, null, areaGeo);
             dc.DrawGeometry(null, NoiseStrokePen, strokeGeo);
 
-            // 3b. Harmonic stems (derived width prevents overlap even on low fundamentals).
+            // 3b. Harmonic stems (derived width stays crisp even with 40+ dense bass harmonics) + spectral envelope silhouette.
             double spacingPx = _live.FrequencyHz / MaxFreqHz * plotW;
-            double barW = Math.Clamp(spacingPx * 0.34, 2.2, 6.0);
+            double barW = Math.Clamp(spacingPx * 0.42, 1.4, 6.0);
             double halfBar = barW * 0.5;
+            double barRadius = barW >= 3.0 ? 1.2 : 0.6;
 
-            for (int i = 0; i < count; i++)
+            var envGeo = new StreamGeometry();
+            using (var egc = envGeo.Open())
             {
-                double f = _live.HarmonicFreqsHz[i];
-                if (f > MaxFreqHz) break;
-                double sx = FreqToX(f);
-                double sy = DbToY(_live.HarmonicsDb[i]);
-                double barH = Math.Max(1.0, plotBottom - sy);
-
-                bool inRing = f >= RingLoHz && f <= RingHiHz;
-                SolidColorBrush stemBrush = inRing
-                    ? RingGoldBrush
-                    : f > RingHiHz ? HighHarmBrush : _vocalBrush;
-                SolidColorBrush capBrush = inRing
-                    ? WhiteCoreBrush
-                    : f > RingHiHz ? TextBrush : _vocalCapBrush;
-
-                dc.DrawRoundedRectangle(stemBrush, null, new Rect(sx - halfBar, sy, barW, barH), 1.2, 1.2);
-                dc.DrawRectangle(capBrush, null, new Rect(sx - halfBar, sy, barW, Math.Min(2.0, barH)));
-
-                // Peak-hold ghost cap (shows recent harmonic max as you adjust your vocal tract).
-                if (i < _peakHoldDb.Length && _peakHoldDb[i] > _live.HarmonicsDb[i] + 1.0f)
+                bool envStarted = false;
+                for (int i = 0; i < count; i++)
                 {
-                    double py = DbToY(_peakHoldDb[i]);
-                    dc.DrawRectangle(PeakHoldBrush, null, new Rect(sx - halfBar, py, barW, 1.5));
+                    double f = _live.HarmonicFreqsHz[i];
+                    if (f > MaxFreqHz) break;
+                    double sx = FreqToX(f);
+                    double sy = DbToY(_live.HarmonicsDb[i]);
+                    double barH = Math.Max(1.0, plotBottom - sy);
+
+                    bool inRing = f >= RingLoHz && f <= RingHiHz;
+                    SolidColorBrush stemBrush = inRing
+                        ? RingGoldBrush
+                        : f > RingHiHz ? HighHarmBrush : _vocalBrush;
+                    SolidColorBrush capBrush = inRing
+                        ? WhiteCoreBrush
+                        : f > RingHiHz ? TextBrush : _vocalCapBrush;
+
+                    dc.DrawRoundedRectangle(stemBrush, null, new Rect(sx - halfBar, sy, barW, barH), barRadius, barRadius);
+                    dc.DrawRectangle(capBrush, null, new Rect(sx - halfBar, sy, barW, Math.Min(2.0, barH)));
+
+                    if (!envStarted)
+                    {
+                        egc.BeginFigure(new Point(sx, sy), isFilled: false, isClosed: false);
+                        envStarted = true;
+                    }
+                    else
+                    {
+                        egc.LineTo(new Point(sx, sy), isStroked: true, isSmoothJoin: true);
+                    }
+
+                    // Peak-hold ghost cap (shows recent harmonic max as you adjust your vocal tract).
+                    if (i < _peakHoldDb.Length && _peakHoldDb[i] > _live.HarmonicsDb[i] + 1.0f)
+                    {
+                        double py = DbToY(_peakHoldDb[i]);
+                        dc.DrawRectangle(PeakHoldBrush, null, new Rect(sx - halfBar, py, barW, 1.5));
+                    }
                 }
             }
+            envGeo.Freeze();
+            dc.DrawGeometry(null, EnvelopePen, envGeo);
         }
         else
         {
@@ -369,9 +388,9 @@ public sealed class VoiceQualityControl : FrameworkElement
             sweetStart: null, sweetEnd: null);
 
         DrawLeverRow(dc, gx, gaugesTop + rowH, innerW, rowH, dpi,
-            name: "厚薄", poles: "轻薄 · 厚紧",
+            name: "胸声", poles: "头声 · 胸声",
             value: _live.Weight, voiced: voiced,
-            color: _live.Weight > 0.78 ? WarmTightColor : (_live.Weight < 0.34 ? ThemeManager.CurrentVocal : CleanGreenColor),
+            color: _live.Weight > 0.74 ? WarmTightColor : (_live.Weight < 0.36 ? ThemeManager.CurrentVocal : CleanGreenColor),
             sweetStart: 0.38, sweetEnd: 0.72);
 
         DrawLeverRow(dc, gx, gaugesTop + rowH * 2, innerW, rowH, dpi,
@@ -455,12 +474,12 @@ public sealed class VoiceQualityControl : FrameworkElement
 
         if (!showLegend) return;
 
-        // Compact 4-item micro-legend evenly spaced under the bar: 基 / 中 / 芯 / 气.
+        // Compact 4-item micro-legend evenly spaced under the bar: 基 (H1) / 体 (H2..2.4k) / 芯 (2.4..4.5k) / 气 (Air).
         double ly = y + stripH + 3;
         (string label, SolidColorBrush brush)[] items =
         [
             ("基", _vocalBrush),
-            ("中", MidBandBrush),
+            ("体", MidBandBrush),
             ("芯", RingGoldBrush),
             ("气", BreathySlateBrush),
         ];
