@@ -95,6 +95,27 @@ internal static class Snapshot
         // Ensure final live point is exact G#4 +5¢ for crisp inspection.
         samples[^1] = new PitchSample(now, PitchMath.FromFrequency(PitchMath.MidiToHz(68.05), 0.97, 0.20f));
         win.Controller.Pitch.LoadSnapshotSamples(samples, now);
+
+        // Run the real VoiceQualityAnalyzer on a realistic synthetic G#4 balanced-mix vocal frame (never fake hardcoded values!).
+        const int sr = 48000;
+        double f0 = PitchMath.MidiToHz(68.05);
+        double[] amps = [1.0, 0.62, 0.38, 0.22, 0.14, 0.25, 0.34, 0.28, 0.19, 0.08, 0.04];
+        var synth = new float[2048];
+        var rng = new Random(7);
+        for (int i = 0; i < synth.Length; i++)
+        {
+            double t = i / (double)sr;
+            double s = 0;
+            for (int h = 0; h < amps.Length; h++)
+                s += amps[h] * Math.Sin(2 * Math.PI * f0 * (h + 1) * t + h * 0.4);
+            s += (rng.NextDouble() * 2 - 1) * 0.09;
+            synth[i] = (float)(s * 0.18);
+        }
+        var qAnalyzer = new VoiceQualityAnalyzer(sr);
+        var qReading = qAnalyzer.Analyze(synth, f0, pitchClarity: 0.96);
+        var peakHold = qReading.HarmonicsDb.Select((db, idx) => idx is 5 or 6 or 7 ? Math.Min(0f, db + 4.5f) : db).ToArray();
+        win.Controller.Pitch.LoadSnapshotQuality(qReading, peakHold);
+
         win.RefreshPitchUiForSnapshot();
     }
 
@@ -121,22 +142,29 @@ internal static class Snapshot
     {
         string outDir = args[0];
         Directory.CreateDirectory(outDir);
+        string? tempDemoRoot = null;
+        if (args.Length > 1 && args[1] == "demo")
+            tempDemoRoot = await DemoData.CreateAsync();
+
         var settings = new AppSettings
         {
             Persist = false, // NEVER touch %APPDATA%\VocalPracticeRecorder\settings.json
-            DataRoot = args.Length > 1 ? (args[1] == "demo" ? await DemoData.CreateAsync() : args[1]) : null,
+            DataRoot = tempDemoRoot ?? (args.Length > 1 ? args[1] : null),
             SidebarOpen = false,
             PitchPanelOpen = false,
             TopmostInCapture = false,
         };
         ThemeManager.Apply(settings);
-        var win = new MainWindow(settings)
+        MainWindow? win = null;
+        try
         {
-            WindowStartupLocation = WindowStartupLocation.Manual,
-            Left = -30000, Top = -30000, Width = 1060, Height = 680,
-            ShowActivated = false, ShowInTaskbar = false,
-        };
-        win.Show();
+            win = new MainWindow(settings)
+            {
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                Left = -30000, Top = -30000, Width = 1060, Height = 680,
+                ShowActivated = false, ShowInTaskbar = false,
+            };
+            win.Show();
         await Task.Delay(1000);
 
         // Assert WDA_EXCLUDEFROMCAPTURE toggles cleanly on AllowsTransparency window.
@@ -165,8 +193,9 @@ internal static class Snapshot
         var topBar = (FrameworkElement)rootGrid.Children[0];
         Crop(RenderOverChecker(rootEl, 2), rootEl, topBar, Path.Combine(outDir, "4-topbar-capture-2x.png"));
 
-        // State 1c: Capture Mode with docked bottom Pitch Monitor expanded (+ 2x close-up).
+        // State 1c: Capture Mode with docked bottom Pitch Monitor expanded (+ 2x close-up, quality mirror collapsed & expanded).
         win.SetPitchPanel(true, save: false);
+        win.SetVoiceQualityPanel(false, save: false);
         win.RefreshPitchUiForSnapshot();
         await Task.Delay(200);
         AssertCaptureTransparency(win, "capture-pitch-open");
@@ -174,6 +203,39 @@ internal static class Snapshot
         Save(RenderOverChecker(rootEl, 1), Path.Combine(outDir, "1c-capture-pitch-open.png"));
         var pitchPanel = (FrameworkElement)win.FindName("PitchPanelBorder");
         Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14-pitch-monitor-2x.png"));
+
+        // State 1d: Pitch Monitor + Real-Time Voice Quality Mirror expanded side-by-side (+ 2x close-up).
+        win.SetVoiceQualityPanel(true, save: false);
+        win.RefreshPitchUiForSnapshot(backingPlayingOverride: false);
+        await Task.Delay(200);
+        AssertCaptureTransparency(win, "capture-pitch-quality-open");
+        AssertPitchPanelInvariants(win, "capture-pitch-quality-open");
+        var vqMirror = (FrameworkElement)win.FindName("VoiceQualityMirror");
+        if (vqMirror.ActualWidth < 290)
+            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow: {vqMirror.ActualWidth:0}px");
+
+        // Automated visual invariant: VoiceQualityMirror must render live harmonic stems (vocal blue + 2.5-4kHz ring gold).
+        var vqTrue = RenderTrueAlpha(rootEl, 1);
+        var vqr = vqMirror.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, vqMirror.ActualWidth, vqMirror.ActualHeight));
+        int vocalStemPx = 0, ringGoldPx = 0;
+        var vocRef = ThemeManager.CurrentVocal;
+        for (int y = (int)vqr.Top + 26; y < (int)vqr.Bottom - 22; y += 2)
+        {
+            for (int x = (int)vqr.Left + 12; x < (int)(vqr.Left + vqr.Width * 0.54); x += 2)
+            {
+                var p = SamplePixel(vqTrue, x, y);
+                if (Math.Abs(p.R - vocRef.R) < 40 && Math.Abs(p.G - vocRef.G) < 40 && Math.Abs(p.B - vocRef.B) < 40)
+                    vocalStemPx++;
+                if (p.R > 200 && p.G > 140 && p.B < 90)
+                    ringGoldPx++;
+            }
+        }
+        Log.Info($"snapshot voice-quality: width={vqr.Width:0} vocalStemPx={vocalStemPx} ringGoldPx={ringGoldPx}");
+        if (vocalStemPx < 15 || ringGoldPx < 10)
+            throw new InvalidOperationException($"VoiceQualityMirror harmonic stems did not render (vocalPx={vocalStemPx}, ringGoldPx={ringGoldPx})");
+
+        Save(RenderOverChecker(rootEl, 1), Path.Combine(outDir, "1d-capture-pitch-quality.png"));
+        Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14b-pitch-quality-2x.png"));
 
         // State 1b: Capture Recording state (with pitch drawer open so red frame + live pitch pill + curve are all verified).
         win.SetRecordingUi(true);
@@ -189,14 +251,17 @@ internal static class Snapshot
         win.SetRecordingUi(false);
         await Task.Delay(150);
 
-        // State 2: Narrow Capture Mode (660x420) with pitch panel open (worst-case height & topbar width stress test).
+        // State 2: Narrow Capture Mode (660x420) with pitch + quality mirror open (worst-case height & width stress test + bleed badge).
         win.Width = 660; win.Height = 420;
-        win.RefreshPitchUiForSnapshot();
+        win.RefreshPitchUiForSnapshot(backingPlayingOverride: true);
         await Task.Delay(350);
         AssertCaptureTransparency(win, "capture-narrow-pitch");
         AssertPitchPanelInvariants(win, "capture-narrow-pitch");
+        if (vqMirror.ActualWidth < 280)
+            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow at 660px: {vqMirror.ActualWidth:0}px");
         Save(RenderOverChecker(rootEl, 1), Path.Combine(outDir, "2-capture-narrow-660.png"));
         Crop(RenderOverChecker(rootEl, 2), rootEl, topBar, Path.Combine(outDir, "4c-topbar-narrow-2x.png"));
+        Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14c-pitch-quality-narrow-2x.png"));
 
         // State 3: Capture Mode with sidebar AND pitch drawer both expanded (+ 2x sidebar header check).
         win.Width = 1060; win.Height = 680;
@@ -340,7 +405,18 @@ internal static class Snapshot
         cw.Close();
 
         win.Close();
+        win = null;
         return 0;
+        }
+        finally
+        {
+            try { win?.Close(); } catch { }
+            if (tempDemoRoot != null)
+            {
+                await Task.Delay(250);
+                try { if (Directory.Exists(tempDemoRoot)) Directory.Delete(tempDemoRoot, recursive: true); } catch { }
+            }
+        }
     }
 
     private static RenderTargetBitmap RenderOverSolid(FrameworkElement el, double scale)

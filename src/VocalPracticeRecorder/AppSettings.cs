@@ -19,6 +19,7 @@ public sealed class AppSettings
     public int? WindowH { get; set; }
     public bool SidebarOpen { get; set; }
     public bool PitchPanelOpen { get; set; }
+    public bool PitchQualityOpen { get; set; }
     public double PitchPanelHeight { get; set; } = 156;
     public bool EditorPitchOverlay { get; set; }
     public bool ExportBurnPitch { get; set; }

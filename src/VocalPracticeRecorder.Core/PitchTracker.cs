@@ -37,6 +37,12 @@ public sealed class PitchTracker
     private double _hpPrevY;
 
     private YinPitchDetector? _detector;
+    private VoiceQualityAnalyzer? _qualityAnalyzer;
+    private readonly VoiceQualitySmoother _qualitySmoother = new();
+    private volatile bool _qualityEnabled;
+    private VoiceQualityReading _latestQuality = VoiceQualityReading.Silent;
+    private float[] _latestPeakHoldDb = [];
+    private double _lastQualityTime = -10;
     private float[] _ring = [];
     private int _ringPos;
     private int _ringFilled;
@@ -86,7 +92,12 @@ public sealed class PitchTracker
             _hpPrevY = 0;
 
             _detector = new YinPitchDetector(effRate);
-            int req = _detector.RequiredSamples;
+            _qualityAnalyzer = new VoiceQualityAnalyzer(effRate);
+            _qualitySmoother.Reset();
+            _latestQuality = VoiceQualityReading.Silent;
+            _latestPeakHoldDb = [];
+            _lastQualityTime = -10;
+            int req = Math.Max(_detector.RequiredSamples, _qualityAnalyzer.WindowSize);
             _ring = new float[req];
             _linear = new float[req];
             _ringPos = 0;
@@ -108,9 +119,66 @@ public sealed class PitchTracker
         }
     }
 
+    /// <summary>Enables live harmonic &amp; voice-quality analysis (0 CPU cost when false).</summary>
+    public bool QualityAnalysisEnabled
+    {
+        get => _qualityEnabled;
+        set
+        {
+            _qualityEnabled = value;
+            if (!value)
+            {
+                lock (_lock)
+                {
+                    if (_frozen) return;
+                    _qualitySmoother.Reset();
+                    _latestQuality = VoiceQualityReading.Silent;
+                    _latestPeakHoldDb = [];
+                }
+            }
+        }
+    }
+
     public PitchReading Latest
     {
         get { lock (_lock) return _latest; }
+    }
+
+    /// <summary>Returns the latest smoothed voice-quality reading (and harmonic peak-hold envelope), or Silent if stale.</summary>
+    public VoiceQualityReading GetLiveQuality(out float[] peakHoldDb, double maxAgeSeconds = 0.30)
+    {
+        lock (_lock)
+        {
+            if (!_latestQuality.IsVoiced)
+            {
+                peakHoldDb = [];
+                return VoiceQualityReading.Silent;
+            }
+            if (_useSyntheticClock)
+            {
+                peakHoldDb = _latestPeakHoldDb;
+                return _latestQuality;
+            }
+            double now = (Stopwatch.GetTimestamp() - _clockStart) / (double)Stopwatch.Frequency;
+            if ((now - _lastQualityTime) <= maxAgeSeconds)
+            {
+                peakHoldDb = _latestPeakHoldDb;
+                return _latestQuality;
+            }
+            peakHoldDb = [];
+            return VoiceQualityReading.Silent;
+        }
+    }
+
+    /// <summary>Injects a deterministic voice-quality reading for headless UI snapshot verification.</summary>
+    public void LoadSnapshotQuality(VoiceQualityReading reading, float[]? peakHoldDb = null)
+    {
+        lock (_lock)
+        {
+            _latestQuality = reading;
+            _latestPeakHoldDb = peakHoldDb ?? reading.HarmonicsDb;
+            _lastQualityTime = _syntheticClock;
+        }
     }
 
     /// <summary>Returns the latest reading, or Silent if no analysis frame arrived within <paramref name="maxAgeSeconds"/>.</summary>
@@ -184,7 +252,7 @@ public sealed class PitchTracker
                 if (++_ringPos == _ring.Length) _ringPos = 0;
                 if (_ringFilled < _ring.Length) _ringFilled++;
 
-                if (++_sinceLastHop >= _hopSamples && _ringFilled == _ring.Length)
+                if (++_sinceLastHop >= _hopSamples && _ringFilled >= _detector.RequiredSamples)
                 {
                     _sinceLastHop = 0;
                     AnalyzeCurrentWindow();
@@ -207,7 +275,7 @@ public sealed class PitchTracker
                 _ring[_ringPos] = 0;
                 if (++_ringPos == _ring.Length) _ringPos = 0;
                 if (_ringFilled < _ring.Length) _ringFilled++;
-                if (++_sinceLastHop >= _hopSamples && _ringFilled == _ring.Length)
+                if (++_sinceLastHop >= _hopSamples && _ringFilled >= _detector.RequiredSamples)
                 {
                     _sinceLastHop = 0;
                     AnalyzeCurrentWindow();
@@ -283,10 +351,19 @@ public sealed class PitchTracker
 
     private void AnalyzeCurrentWindow()
     {
+        int validLen = _ringFilled;
         int n = _ring.Length;
-        int tail = n - _ringPos;
-        Array.Copy(_ring, _ringPos, _linear, 0, tail);
-        if (_ringPos > 0) Array.Copy(_ring, 0, _linear, tail, _ringPos);
+        if (validLen == n)
+        {
+            int tail = n - _ringPos;
+            Array.Copy(_ring, _ringPos, _linear, 0, tail);
+            if (_ringPos > 0) Array.Copy(_ring, 0, _linear, tail, _ringPos);
+        }
+        else
+        {
+            Array.Copy(_ring, 0, _linear, 0, validLen);
+        }
+        var windowSpan = _linear.AsSpan(0, validLen);
 
         double now = _useSyntheticClock
             ? _syntheticClock
@@ -296,7 +373,7 @@ public sealed class PitchTracker
         double? priorHz = (now - _lastVoicedTime) < 0.14 ? _lastVoicedHz : null;
 
         var raw = _detector!.Detect(
-            _linear,
+            windowSpan,
             threshold: sustaining ? SustainThreshold : OnsetThreshold,
             rmsGate: sustaining ? SustainRmsGate : OnsetRmsGate,
             priorHz: priorHz);
@@ -352,6 +429,22 @@ public sealed class PitchTracker
 
         _latest = emitted;
         AppendHistory(new PitchSample(now, emitted));
+
+        if (_qualityEnabled && _qualityAnalyzer != null)
+        {
+            if (emitted.IsVoiced)
+            {
+                var rawQ = _qualityAnalyzer.Analyze(windowSpan, emitted.FrequencyHz, emitted.Clarity);
+                _latestQuality = _qualitySmoother.Update(rawQ, now, HopSeconds);
+                _latestPeakHoldDb = _qualitySmoother.CopyPeakHoldDb();
+                if (_latestQuality.IsVoiced) _lastQualityTime = now;
+            }
+            else
+            {
+                _latestQuality = _qualitySmoother.Update(VoiceQualityReading.Silent, now, HopSeconds);
+                if (!_latestQuality.IsVoiced) _latestPeakHoldDb = [];
+            }
+        }
     }
 
     private void AppendHistory(PitchSample sample)

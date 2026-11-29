@@ -360,10 +360,12 @@ public sealed class PitchMonitorControl : FrameworkElement
         var centsFt = MakeText(_live.IsVoiced ? _live.CentsText : " ", 11.5, MonoTypeface, zoneBrush, dpi);
         var hzFt = MakeText(_live.IsVoiced ? $"{_live.FrequencyHz:0}Hz" : " ", 10, UiTypeface, SubtleBrush, dpi);
 
-        double barGap = 7;
+        double barGap = 5;
         double barH = 5;
+        // Reserve 36 px at the bottom of the right HUD for the centered "音质" toggle pill in MainWindow.
+        double bottomReserve = 36;
         double totalH = noteFt.Height + 1 + centsFt.Height + 1 + hzFt.Height + barGap + barH;
-        double topY = Math.Max(8, (h - BottomPad - totalH) * 0.5);
+        double topY = Math.Max(4, (h - bottomReserve - totalH) * 0.5);
 
         // Big note name
         dc.DrawText(noteFt, new Point(cx - noteFt.Width * 0.5, topY));
@@ -379,7 +381,7 @@ public sealed class PitchMonitorControl : FrameworkElement
         // Mini horizontal tuning bar (-50¢ .. +50¢) derived from actual text heights
         double barW = w - 18;
         double barX = x + 9;
-        double barY = Math.Min(h - BottomPad - 8, yHz + hzFt.Height + barGap);
+        double barY = Math.Min(h - bottomReserve - 6, yHz + hzFt.Height + barGap);
         dc.DrawRoundedRectangle(TunerTrackBrush, null, new Rect(barX, barY, barW, 3), 1.5, 1.5);
         // Center 0¢ tick
         dc.DrawRectangle(TunerTickBrush, null, new Rect(cx - 0.5, barY - 2, 1, 7));

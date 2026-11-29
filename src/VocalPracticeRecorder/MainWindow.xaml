@@ -306,9 +306,31 @@
                                   Background="#2A2E37" Visibility="Collapsed"
                                   DragCompleted="OnPitchSplitterDragCompleted" />
 
-                    <!-- Docked bottom real-time pitch curve (solid opaque, never overlaps capture hole) -->
+                    <!-- Docked bottom real-time pitch curve + collapsible voice-quality mirror (solid opaque, never overlaps capture hole) -->
                     <Border x:Name="PitchPanelBorder" Grid.Row="2" Background="#181B22" Visibility="Collapsed">
-                        <views:PitchMonitorControl x:Name="PitchMonitor" ToolTip="滚轮缩放音域 · 拖动上下平移 · 双击重置自动跟随" />
+                        <Grid x:Name="PitchDrawerGrid">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="PitchCurveCol" Width="*" MinWidth="240" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition x:Name="PitchQualityCol" Width="0" />
+                            </Grid.ColumnDefinitions>
+
+                            <Grid Grid.Column="0">
+                                <views:PitchMonitorControl x:Name="PitchMonitor"
+                                                           ToolTip="滚轮缩放音域 · 拖动上下平移 · 双击重置自动跟随" />
+                                <ToggleButton x:Name="VoiceQualityToggle" Style="{StaticResource SubtlePillToggle}"
+                                              Content="音质" Width="56" Height="22" Padding="0" FontSize="11"
+                                              HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,13,10"
+                                              Click="OnToggleVoiceQuality"
+                                              ToolTip="展开/收起实时音质镜（谐波组成 · 声带闭合 · 2.5–4 kHz 穿透芯）" />
+                            </Grid>
+
+                            <Rectangle x:Name="VoiceQualityDivider" Grid.Column="1" Width="1"
+                                       Fill="#28FFFFFF" Visibility="Collapsed" />
+
+                            <views:VoiceQualityControl x:Name="VoiceQualityMirror" Grid.Column="2" Visibility="Collapsed"
+                                                       ToolTip="实时声音组成镜 · 点击画面可定格/恢复当前帧" />
+                        </Grid>
                     </Border>
                 </Grid>
 

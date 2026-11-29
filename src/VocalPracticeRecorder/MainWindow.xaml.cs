@@ -75,6 +75,7 @@ public partial class MainWindow : Window
     private bool _sidebarClamped;
     private double _pitchPanelHeight = 156;
     private bool _pitchPanelOpen;
+    private bool _voiceQualityOpen;
     private int _pitchAddedBottomPx;
     private bool _pitchClamped;
     private string? _lastDeviceError;
@@ -130,6 +131,7 @@ public partial class MainWindow : Window
         SetSidebar(_settings.SidebarOpen, save: false, resizeOutward: false);
         _pitchPanelHeight = Math.Clamp(_settings.PitchPanelHeight, PitchMinH, PitchMaxH);
         SetPitchPanel(_settings.PitchPanelOpen, save: false, resizeOutward: false);
+        SetVoiceQualityPanel(_settings.PitchQualityOpen, save: false);
         PinToggle.IsChecked = _settings.TopmostInCapture;
         Topmost = _settings.TopmostInCapture;
         UpdateWindowFrameBrush();
@@ -367,7 +369,47 @@ public partial class MainWindow : Window
             _settings.Save();
         }
         if (open) PitchMonitor.UpdateFrom(_controller.Pitch);
+        SyncQualityAnalysisEnabled();
         Dispatcher.BeginInvoke(UpdateCaptureTooltip, DispatcherPriority.Loaded);
+    }
+
+    private void OnToggleVoiceQuality(object sender, RoutedEventArgs e) =>
+        SetVoiceQualityPanel(VoiceQualityToggle.IsChecked == true, save: true);
+
+    public void SetVoiceQualityPanel(bool open, bool save = true)
+    {
+        _voiceQualityOpen = open;
+        VoiceQualityToggle.IsChecked = open;
+        VoiceQualityMirror.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        VoiceQualityDivider.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (open)
+        {
+            PitchCurveCol.Width = new GridLength(1.05, GridUnitType.Star);
+            PitchQualityCol.MinWidth = 290;
+            PitchQualityCol.MaxWidth = 480;
+            PitchQualityCol.Width = new GridLength(0.95, GridUnitType.Star);
+        }
+        else
+        {
+            VoiceQualityMirror.SetFrozen(false);
+            PitchCurveCol.Width = new GridLength(1, GridUnitType.Star);
+            PitchQualityCol.MinWidth = 0;
+            PitchQualityCol.MaxWidth = 0;
+            PitchQualityCol.Width = new GridLength(0);
+        }
+        SyncQualityAnalysisEnabled();
+        if (save)
+        {
+            _settings.PitchQualityOpen = open;
+            _settings.Save();
+        }
+        if (open && _pitchPanelOpen)
+            VoiceQualityMirror.UpdateFrom(_controller.Pitch, _backLevel > 0.025f);
+    }
+
+    private void SyncQualityAnalysisEnabled()
+    {
+        _controller.Pitch.QualityAnalysisEnabled = _pitchPanelOpen && _voiceQualityOpen && !IsEditorOpen;
     }
 
     private void UpdatePitchMaxHeight(double? windowHeightDip = null)
@@ -508,7 +550,13 @@ public partial class MainWindow : Window
         }
     }
 
-    internal void RefreshPitchUiForSnapshot() => UpdatePitchUi(snapAutoFollow: true);
+    private bool? _snapshotBackingOverride;
+
+    internal void RefreshPitchUiForSnapshot(bool? backingPlayingOverride = null)
+    {
+        if (backingPlayingOverride.HasValue) _snapshotBackingOverride = backingPlayingOverride;
+        UpdatePitchUi(snapAutoFollow: true);
+    }
 
     private void UpdatePitchUi(bool snapAutoFollow)
     {
@@ -534,7 +582,12 @@ public partial class MainWindow : Window
             PitchCentsText.Text = "";
             PitchBarMarker.Visibility = Visibility.Collapsed;
         }
-        if (_pitchPanelOpen) PitchMonitor.UpdateFrom(_controller.Pitch, snapAutoFollow);
+        if (_pitchPanelOpen)
+        {
+            PitchMonitor.UpdateFrom(_controller.Pitch, snapAutoFollow);
+            if (_voiceQualityOpen)
+                VoiceQualityMirror.UpdateFrom(_controller.Pitch, _snapshotBackingOverride ?? (_backLevel > 0.025f));
+        }
     }
 
     // ---------------- Recording (in-place viewfinder) ----------------
@@ -554,6 +607,7 @@ public partial class MainWindow : Window
         CaptureAreaGrid.Visibility = Visibility.Visible;
         Topmost = _settings.TopmostInCapture;
         UpdateWindowFrameBrush();
+        SyncQualityAnalysisEnabled();
         if (!_controller.DevicesOpen) OpenDevices();
         UpdateCaptureTooltip();
     }
@@ -829,6 +883,7 @@ public partial class MainWindow : Window
         EditorTopBar.Visibility = Visibility.Visible;
         EditorHostBorder.Visibility = Visibility.Visible;
         OuterFrame.BorderBrush = (Brush)FindResource("ControlStrokeColorDefaultBrush");
+        _controller.Pitch.QualityAnalysisEnabled = false;
     }
 
     private async void OnTakeSelected(object sender, SelectionChangedEventArgs e)
