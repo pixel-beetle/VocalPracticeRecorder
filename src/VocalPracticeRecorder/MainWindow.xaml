@@ -322,14 +322,14 @@
                                               Content="音质" Width="56" Height="22" Padding="0" FontSize="11"
                                               HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,13,10"
                                               Click="OnToggleVoiceQuality"
-                                              ToolTip="展开/收起实时音质镜（谐波组成 · 声带闭合 · 2.5–4 kHz 穿透芯）" />
+                                              ToolTip="展开/收起客观声学镜（滚动窄带语图 · 个人参照系 · 频谱包络对比）" />
                             </Grid>
 
                             <Rectangle x:Name="VoiceQualityDivider" Grid.Column="1" Width="1"
                                        Fill="#28FFFFFF" Visibility="Collapsed" />
 
                             <views:VoiceQualityControl x:Name="VoiceQualityMirror" Grid.Column="2" Visibility="Collapsed"
-                                                       ToolTip="实时声音组成镜 · 点击画面可定格/恢复当前帧" />
+                                                       ToolTip="点击语图定格/恢复 · 右键参照系节点可重命名/重采/删除" />
                         </Grid>
                     </Border>
                 </Grid>

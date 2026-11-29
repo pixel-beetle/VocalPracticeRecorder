@@ -24,6 +24,15 @@ public sealed class VoiceQualityReading
 {
     /// <summary>Covers down to C2 (65 Hz) all the way past 5.4 kHz so low male notes never truncate the 2.5-4 kHz ring band.</summary>
     public const int MaxHarmonics = 84;
+    /// <summary>32 loudness-invariant Log-Mel spectral envelope bands (80 Hz .. 7500 Hz) for personal reference mapping and delta plots.</summary>
+    public const int MelBandCount = 32;
+    /// <summary>220 linear frequency rows covering 0 .. 5200 Hz (~23.6 Hz/row) for crisp narrowband spectrogram display.</summary>
+    public const int SpectrogramBins = 220;
+    public const double SpectrogramMaxHz = 5200.0;
+    public const double MelMinHz = 80.0;
+    public const double MelMaxHz = 7500.0;
+
+    public static readonly float[] MelCenterFreqsHz = BuildMelCenters();
 
     public static readonly VoiceQualityReading Silent = new()
     {
@@ -33,7 +42,22 @@ public sealed class VoiceQualityReading
         HarmonicsDb = [],
         HarmonicFreqsHz = [],
         NoiseFloorDb = [],
+        MelProfile = [],
     };
+
+    private static float[] BuildMelCenters()
+    {
+        static double HzToMel(double hz) => 2595.0 * Math.Log10(1.0 + hz / 700.0);
+        static double MelToHz(double mel) => 700.0 * (Math.Pow(10.0, mel / 2595.0) - 1.0);
+        double lo = HzToMel(MelMinHz), hi = HzToMel(MelMaxHz);
+        var centers = new float[MelBandCount];
+        for (int i = 0; i < MelBandCount; i++)
+        {
+            double mel = lo + (hi - lo) * (i + 1) / (MelBandCount + 1);
+            centers[i] = (float)MelToHz(mel);
+        }
+        return centers;
+    }
 
     public bool IsVoiced { get; init; }
     public double FrequencyHz { get; init; }
@@ -57,6 +81,12 @@ public sealed class VoiceQualityReading
 
     /// <summary>Excess harmonic energy in 2.4-4.2 kHz vs 0-2.2 kHz core (dB, Singing Power / Twang Ring Ratio).</summary>
     public double RingRatioDb { get; init; }
+
+    /// <summary>Harmonic spectral centroid across 0..5.5 kHz in Hz (objective brightness center of mass).</summary>
+    public double CentroidHz { get; init; }
+
+    /// <summary>Loudness-invariant 32-band Log-Mel spectral envelope in dB (zero-mean across bands).</summary>
+    public float[] MelProfile { get; init; } = [];
 
     // --- Normalized 0..1 muscle-lever axes for direct visual feedback ---
 
@@ -140,6 +170,12 @@ public sealed class VoiceQualityAnalyzer
     private readonly Complex[] _cepBuf;
     private readonly double[] _power;
     private readonly double[] _logSpec;
+    private double _lastMaxPower;
+
+    // Precomputed triangular Mel filterbank (32 bands, 80..7500 Hz) for zero-allocation timbre fingerprinting.
+    private readonly int[] _melBinStart = new int[VoiceQualityReading.MelBandCount];
+    private readonly float[][] _melWeights = new float[VoiceQualityReading.MelBandCount][];
+    private readonly float[] _tmpMel = new float[VoiceQualityReading.MelBandCount];
 
     // Temporary per-call arrays (reused inside Analyze, copied into immutable reading).
     private readonly float[] _tmpFreqs = new float[VoiceQualityReading.MaxHarmonics];
@@ -183,20 +219,73 @@ public sealed class VoiceQualityAnalyzer
         _cepBuf = new Complex[_cepFftSize];
         _power = new double[_fftSize / 2 + 1];
         _logSpec = new double[_fftSize / 2 + 1];
+
+        BuildMelFilterbank();
+    }
+
+    private void BuildMelFilterbank()
+    {
+        static double HzToMel(double hz) => 2595.0 * Math.Log10(1.0 + hz / 700.0);
+        static double MelToHz(double mel) => 700.0 * (Math.Pow(10.0, mel / 2595.0) - 1.0);
+
+        int half = _fftSize / 2;
+        double maxHz = Math.Min(VoiceQualityReading.MelMaxHz, _sampleRate * 0.46);
+        double loMel = HzToMel(VoiceQualityReading.MelMinHz);
+        double hiMel = HzToMel(maxHz);
+        int bands = VoiceQualityReading.MelBandCount;
+
+        var edges = new double[bands + 2];
+        for (int i = 0; i < edges.Length; i++)
+            edges[i] = MelToHz(loMel + (hiMel - loMel) * i / (bands + 1));
+
+        for (int b = 0; b < bands; b++)
+        {
+            double fL = edges[b], fC = edges[b + 1], fR = edges[b + 2];
+            int k0 = Math.Clamp((int)Math.Floor(fL / _binHz), 1, half - 1);
+            int k1 = Math.Clamp((int)Math.Ceiling(fR / _binHz), k0, half - 1);
+            int len = Math.Max(1, k1 - k0 + 1);
+            var w = new float[len];
+            double sum = 0;
+            for (int i = 0; i < len; i++)
+            {
+                double f = (k0 + i) * _binHz;
+                double val = f <= fC
+                    ? (f - fL) / Math.Max(1e-6, fC - fL)
+                    : (fR - f) / Math.Max(1e-6, fR - fC);
+                if (val < 0) val = 0;
+                w[i] = (float)val;
+                sum += val;
+            }
+            if (sum <= 1e-6)
+            {
+                int kc = Math.Clamp((int)Math.Round(fC / _binHz), 1, half - 1);
+                _melBinStart[b] = kc;
+                _melWeights[b] = [1f];
+            }
+            else
+            {
+                for (int i = 0; i < len; i++) w[i] = (float)(w[i] / sum);
+                _melBinStart[b] = k0;
+                _melWeights[b] = w;
+            }
+        }
     }
 
     /// <summary>
-    /// Analyzes the latest <see cref="WindowSize"/> samples of <paramref name="mono"/> at known pitch <paramref name="f0Hz"/>.
+    /// Computes the Blackman-windowed FFT power spectrum for <paramref name="mono"/> once,
+    /// allowing both narrowband spectrogram extraction and voiced harmonic/Mel analysis without duplicate FFTs.
     /// </summary>
-    public VoiceQualityReading Analyze(ReadOnlySpan<float> mono, double f0Hz, double pitchClarity = 0.95, double confidence = 1.0)
+    public bool ComputeSpectrum(ReadOnlySpan<float> mono)
     {
-        if (f0Hz < MinCombFreqHz || f0Hz > 1400.0 || mono.Length < Math.Min(_windowSize, 512))
-            return VoiceQualityReading.Silent;
+        if (mono.Length < Math.Min(_windowSize, 512))
+        {
+            _lastMaxPower = 0;
+            return false;
+        }
 
         int useLen = Math.Min(mono.Length, _windowSize);
         var slice = mono[^useLen..];
 
-        // 1. Remove DC and apply Blackman window (centered if shorter than _windowSize).
         double mean = 0;
         for (int i = 0; i < useLen; i++) mean += slice[i];
         mean /= useLen;
@@ -229,7 +318,68 @@ public sealed class VoiceQualityAnalyzer
             if (p > maxPower) maxPower = p;
             _logSpec[k] = 10.0 * Math.Log10(p + Eps);
         }
-        if (maxPower < 1e-11) return VoiceQualityReading.Silent;
+        _lastMaxPower = maxPower;
+        return maxPower >= 1e-11;
+    }
+
+    /// <summary>
+    /// Packs the latest computed spectrum into a peak-preserving 220-row (0..5.2 kHz) spectrogram slice (0..255).
+    /// Updates <paramref name="adaptivePeakDb"/> smoothly so silence stays dark while singing spans 54 dB of sharp detail.
+    /// </summary>
+    public void FillSpectrogramColumn(Span<byte> dest, ref double adaptivePeakDb, double dtSeconds = 0.02)
+    {
+        int rows = Math.Min(dest.Length, VoiceQualityReading.SpectrogramBins);
+        if (rows <= 0) return;
+
+        // Track active vocal peak with fast attack and gentle ~4 s decay, floored so room noise stays dark.
+        double framePeakDb = _lastMaxPower > 1e-12 ? 10.0 * Math.Log10(_lastMaxPower) : -90.0;
+        const double minRefDb = -18.0; // prevents dead room noise from blowing up the spectrogram
+        if (framePeakDb > adaptivePeakDb)
+            adaptivePeakDb = adaptivePeakDb * 0.45 + framePeakDb * 0.55;
+        else
+            adaptivePeakDb = Math.Max(minRefDb, adaptivePeakDb - 5.5 * Math.Clamp(dtSeconds, 0.005, 0.2));
+
+        double topDb = Math.Max(minRefDb, adaptivePeakDb);
+        double floorDb = topDb - 54.0;
+        double invSpan = 255.0 / (topDb - floorDb);
+
+        int half = _fftSize / 2;
+        double hzPerRow = VoiceQualityReading.SpectrogramMaxHz / rows;
+
+        for (int r = 0; r < rows; r++)
+        {
+            double f0 = r * hzPerRow;
+            double f1 = (r + 1) * hzPerRow;
+            int k0 = Math.Clamp((int)Math.Floor(f0 / _binHz), 1, half - 1);
+            int k1 = Math.Clamp((int)Math.Ceiling(f1 / _binHz), k0, half - 1);
+            // Max-pool within each display row so razor-thin harmonic peaks never blur away.
+            double maxP = _power[k0];
+            for (int k = k0 + 1; k <= k1; k++)
+                if (_power[k] > maxP) maxP = _power[k];
+
+            double db = 10.0 * Math.Log10(maxP + Eps);
+            int v = (int)Math.Round((db - floorDb) * invSpan);
+            dest[r] = (byte)Math.Clamp(v, 0, 255);
+        }
+    }
+
+    /// <summary>
+    /// Analyzes the latest <see cref="WindowSize"/> samples of <paramref name="mono"/> at known pitch <paramref name="f0Hz"/>.
+    /// </summary>
+    public VoiceQualityReading Analyze(ReadOnlySpan<float> mono, double f0Hz, double pitchClarity = 0.95, double confidence = 1.0)
+    {
+        if (f0Hz < MinCombFreqHz || f0Hz > 1400.0 || !ComputeSpectrum(mono))
+            return VoiceQualityReading.Silent;
+        return AnalyzeFromComputedSpectrum(f0Hz, pitchClarity, confidence);
+    }
+
+    /// <summary>Runs harmonic comb, vocal-band CPP, and 32-band Mel fingerprint on the already-computed spectrum.</summary>
+    public VoiceQualityReading AnalyzeFromComputedSpectrum(double f0Hz, double pitchClarity = 0.95, double confidence = 1.0)
+    {
+        if (f0Hz < MinCombFreqHz || f0Hz > 1400.0 || _lastMaxPower < 1e-11)
+            return VoiceQualityReading.Silent;
+
+        int half = _fftSize / 2;
 
         // 2. Real Cepstral Peak Prominence (Hillenbrand 1994) around fundamental quefrency.
         double cppDb = ComputeCpp(f0Hz);
@@ -346,12 +496,23 @@ public sealed class VoiceQualityAnalyzer
             noiseDb[i] = (float)Math.Clamp(10.0 * Math.Log10(nEq + Eps) - refDb, FloorDb, 0.0);
         }
 
-        // 4. Derive raw physical metrics.
+        // 4. Derive raw physical metrics + 32-band loudness-invariant Mel fingerprint + harmonic spectral centroid.
         double hnrDb = Math.Clamp(10.0 * Math.Log10((totalHarmExcess + 1e-15) / (totalBandNoise + 1e-15)), -6.0, 42.0);
         double h1MinusH2 = harmDb[0] - harmDb[1];
         double slopeDbPerOct = ComputeLowOrderSlopeDbPerOct(harmDb, freqs, maxH);
         double lowBodyVsH1Db = Math.Clamp(10.0 * Math.Log10((lowBodyExcessPow + 1e-15) / (h1ExcessPow + 1e-15)), -26.0, 14.0);
         double ringRatioDb = Math.Clamp(10.0 * Math.Log10((ringHarmPow + 1e-15) / (coreHarmPow + 1e-15)), -45.0, 6.0);
+
+        double centNum = 0, centDen = 0;
+        for (int i = 0; i < maxH; i++)
+        {
+            double amp = Math.Sqrt(Math.Max(0, _tmpExcessPow[i]));
+            centNum += _tmpFreqs[i] * amp;
+            centDen += amp;
+        }
+        double centroidHz = centDen > 1e-12 ? centNum / centDen : f0Hz;
+
+        var melProfile = ComputeTrueEnvelopeMelProfile(maxH, refDb);
 
         // 5. Map raw physical metrics to 0..1 muscle-lever axes.
         // Purity: driven primarily by Comb HNR (stays accurate even for clean 1-harmonic head voice!),
@@ -392,6 +553,8 @@ public sealed class VoiceQualityAnalyzer
             HarmonicSlopeDbPerOct = slopeDbPerOct,
             LowBodyVsH1Db = lowBodyVsH1Db,
             RingRatioDb = ringRatioDb,
+            CentroidHz = centroidHz,
+            MelProfile = melProfile,
             Purity = purity,
             Weight = weight,
             Ring = ring,
@@ -406,6 +569,83 @@ public sealed class VoiceQualityAnalyzer
             HarmonicsDb = harmDb,
             NoiseFloorDb = noiseDb,
         };
+    }
+
+    /// <summary>
+    /// Computes a smooth, pitch-invariant 32-band Log-Mel true spectral envelope (mean-normalized in dB).
+    /// Interpolates smoothly across detected harmonic peaks (eliminating inter-harmonic comb zigzags below 1.5 kHz)
+    /// and takes max with raw broadband Mel energy so aspiration/breath shelves above harmonics are preserved faithfully.
+    /// </summary>
+    private float[] ComputeTrueEnvelopeMelProfile(int harmCount, double refDb)
+    {
+        int bands = VoiceQualityReading.MelBandCount;
+        var centers = VoiceQualityReading.MelCenterFreqsHz;
+        double floorDb = -54.0;
+
+        // Precompute raw harmonic peak dB relative to refDb.
+        Span<double> hDb = stackalloc double[harmCount];
+        for (int i = 0; i < harmCount; i++)
+            hDb[i] = Math.Clamp(10.0 * Math.Log10(_tmpHarmPow[i] + Eps) - refDb, floorDb, 0.0);
+
+        double sum = 0;
+        for (int b = 0; b < bands; b++)
+        {
+            double fc = centers[b];
+
+            // Raw broadband Mel band level relative to refDb (captures air/breath hiss and >5 kHz shelf).
+            int k0 = _melBinStart[b];
+            var w = _melWeights[b];
+            double rawE = 0;
+            for (int i = 0; i < w.Length; i++) rawE += _power[k0 + i] * w[i];
+            // Scale bin-average power to approximate lobe power so raw noise compares on the same scale as harmonic peaks.
+            double rawDb = Math.Clamp(10.0 * Math.Log10(rawE * 3.0 + Eps) - refDb, floorDb, 0.0);
+
+            double envDb;
+            if (harmCount >= 2 && fc <= _tmpFreqs[harmCount - 1])
+            {
+                if (fc <= _tmpFreqs[0])
+                {
+                    // Flat gentle hold below H1 avoids an artificial -54 dB cliff when singing higher notes.
+                    envDb = hDb[0];
+                }
+                else
+                {
+                    // Locate bracketing harmonics and interpolate smoothly in dB.
+                    int hi = 1;
+                    while (hi < harmCount - 1 && _tmpFreqs[hi] < fc) hi++;
+                    int lo = hi - 1;
+                    double f0 = _tmpFreqs[lo], f1 = _tmpFreqs[hi];
+                    double t = Math.Clamp((fc - f0) / Math.Max(1e-6, f1 - f0), 0.0, 1.0);
+                    envDb = hDb[lo] + (hDb[hi] - hDb[lo]) * t;
+                }
+                // Preserve broadband breath noise wherever it rises above weak harmonics.
+                envDb = Math.Max(envDb, rawDb);
+            }
+            else
+            {
+                envDb = rawDb;
+            }
+
+            _tmpMel[b] = (float)envDb;
+            sum += envDb;
+        }
+
+        // Light 3-tap smoothing [0.2, 0.6, 0.2] produces a clean vocal-tract formant silhouette without blurring peaks.
+        var profile = new float[bands];
+        double smoothMean = 0;
+        for (int b = 0; b < bands; b++)
+        {
+            float prev = _tmpMel[Math.Max(0, b - 1)];
+            float cur = _tmpMel[b];
+            float next = _tmpMel[Math.Min(bands - 1, b + 1)];
+            float sm = 0.2f * prev + 0.6f * cur + 0.2f * next;
+            profile[b] = sm;
+            smoothMean += sm;
+        }
+        smoothMean /= bands;
+        for (int b = 0; b < bands; b++)
+            profile[b] = (float)(profile[b] - smoothMean);
+        return profile;
     }
 
     private double SampleValleyDensity(double centerBin, double spacingBins, int half)
@@ -521,12 +761,13 @@ public sealed class VoiceQualitySmoother
 
     private bool _hasState;
     private double _lastVoicedTime = -10;
-    private double _hnrDb, _cppDb, _h1h2, _slope, _lowBodyVsH1, _ringRatioDb;
+    private double _hnrDb, _cppDb, _h1h2, _slope, _lowBodyVsH1, _ringRatioDb, _centroidHz;
     private double _purity, _weight, _ring;
     private double _bandLow, _bandMid, _bandRing, _bandAir;
     private readonly float[] _harmDb = new float[VoiceQualityReading.MaxHarmonics];
     private readonly float[] _noiseDb = new float[VoiceQualityReading.MaxHarmonics];
     private readonly float[] _peakHoldDb = new float[VoiceQualityReading.MaxHarmonics];
+    private readonly float[] _melProfile = new float[VoiceQualityReading.MelBandCount];
     private int _harmCount;
 
     public float[] CopyPeakHoldDb()
@@ -565,6 +806,7 @@ public sealed class VoiceQualitySmoother
             _slope = raw.HarmonicSlopeDbPerOct;
             _lowBodyVsH1 = raw.LowBodyVsH1Db;
             _ringRatioDb = raw.RingRatioDb;
+            _centroidHz = raw.CentroidHz;
             _purity = raw.Purity;
             _weight = raw.Weight;
             _ring = raw.Ring;
@@ -579,6 +821,8 @@ public sealed class VoiceQualitySmoother
                 _noiseDb[i] = raw.NoiseFloorDb[i];
                 _peakHoldDb[i] = raw.HarmonicsDb[i];
             }
+            if (raw.MelProfile.Length == _melProfile.Length)
+                Array.Copy(raw.MelProfile, _melProfile, _melProfile.Length);
         }
         else
         {
@@ -588,6 +832,7 @@ public sealed class VoiceQualitySmoother
             _slope = Lerp(_slope, raw.HarmonicSlopeDbPerOct, MetricAlpha);
             _lowBodyVsH1 = Lerp(_lowBodyVsH1, raw.LowBodyVsH1Db, MetricAlpha);
             _ringRatioDb = Lerp(_ringRatioDb, raw.RingRatioDb, MetricAlpha);
+            _centroidHz = Lerp(_centroidHz, raw.CentroidHz, MetricAlpha);
             _purity = Lerp(_purity, raw.Purity, MetricAlpha);
             _weight = Lerp(_weight, raw.Weight, MetricAlpha);
             _ring = Lerp(_ring, raw.Ring, MetricAlpha);
@@ -595,6 +840,12 @@ public sealed class VoiceQualitySmoother
             _bandMid = Lerp(_bandMid, raw.BandMid, MetricAlpha);
             _bandRing = Lerp(_bandRing, raw.BandRing, MetricAlpha);
             _bandAir = Lerp(_bandAir, raw.BandAir, MetricAlpha);
+
+            if (raw.MelProfile.Length == _melProfile.Length)
+            {
+                for (int i = 0; i < _melProfile.Length; i++)
+                    _melProfile[i] = (float)Lerp(_melProfile[i], raw.MelProfile[i], MetricAlpha);
+            }
 
             int prevCount = _harmCount;
             _harmCount = raw.HarmonicCount;
@@ -621,8 +872,10 @@ public sealed class VoiceQualitySmoother
 
         var hOut = new float[_harmCount];
         var nOut = new float[_harmCount];
+        var mOut = new float[_melProfile.Length];
         Array.Copy(_harmDb, hOut, _harmCount);
         Array.Copy(_noiseDb, nOut, _harmCount);
+        Array.Copy(_melProfile, mOut, _melProfile.Length);
 
         return new VoiceQualityReading
         {
@@ -634,6 +887,8 @@ public sealed class VoiceQualitySmoother
             HarmonicSlopeDbPerOct = _slope,
             LowBodyVsH1Db = _lowBodyVsH1,
             RingRatioDb = _ringRatioDb,
+            CentroidHz = _centroidHz,
+            MelProfile = mOut,
             Purity = _purity,
             Weight = _weight,
             Ring = _ring,

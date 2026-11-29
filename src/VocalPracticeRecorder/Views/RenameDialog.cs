@@ -11,9 +11,9 @@ public sealed class RenameDialog : Window
     public string Value => _box.Text;
     public bool ApplyToGroup => _all.IsChecked == true;
 
-    public RenameDialog(string current, int groupCount)
+    public RenameDialog(string current, int groupCount, string title = "重命名曲名")
     {
-        Title = "重命名曲名";
+        Title = title;
         Width = 420;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.NoResize;

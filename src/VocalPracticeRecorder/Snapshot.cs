@@ -96,25 +96,74 @@ internal static class Snapshot
         samples[^1] = new PitchSample(now, PitchMath.FromFrequency(PitchMath.MidiToHz(68.05), 0.97, 0.20f));
         win.Controller.Pitch.LoadSnapshotSamples(samples, now);
 
-        // Run the real VoiceQualityAnalyzer on a realistic synthetic G#4 balanced-mix vocal frame (never fake hardcoded values!).
+        // Run the real VoiceQualityAnalyzer to synthesize both a 6-second rolling narrowband spectrogram
+        // AND 4 realistic personal reference anchors (厚胸声 / 亮头声 / 气声 / 理想混声) — zero fake hardcoded visuals!
         const int sr = 48000;
-        double f0 = PitchMath.MidiToHz(68.05);
-        double[] amps = [1.0, 0.62, 0.38, 0.22, 0.14, 0.25, 0.34, 0.28, 0.19, 0.08, 0.04];
-        var synth = new float[2048];
-        var rng = new Random(7);
-        for (int i = 0; i < synth.Length; i++)
-        {
-            double t = i / (double)sr;
-            double s = 0;
-            for (int h = 0; h < amps.Length; h++)
-                s += amps[h] * Math.Sin(2 * Math.PI * f0 * (h + 1) * t + h * 0.4);
-            s += (rng.NextDouble() * 2 - 1) * 0.09;
-            synth[i] = (float)(s * 0.18);
-        }
         var qAnalyzer = new VoiceQualityAnalyzer(sr);
-        var qReading = qAnalyzer.Analyze(synth, f0, pitchClarity: 0.96);
-        var peakHold = qReading.HarmonicsDb.Select((db, idx) => idx is 5 or 6 or 7 ? Math.Min(0f, db + 4.5f) : db).ToArray();
-        win.Controller.Pitch.LoadSnapshotQuality(qReading, peakHold);
+
+        static float[] SynthFrame(double hz, double[] amps, double noise, int seed)
+        {
+            var buf = new float[2048];
+            var rng = new Random(seed);
+            for (int i = 0; i < buf.Length; i++)
+            {
+                double t = i / (double)sr;
+                double s = 0;
+                for (int h = 0; h < amps.Length; h++)
+                    s += amps[h] * Math.Sin(2 * Math.PI * hz * (h + 1) * t + h * 0.37);
+                if (noise > 0) s += (rng.NextDouble() * 2 - 1) * noise;
+                buf[i] = (float)(s * 0.16);
+            }
+            return buf;
+        }
+
+        // Build 6s scrolling narrowband spectrogram synchronized with the demo pitch trace above.
+        var specSlices = new List<(double, byte[])>();
+        double adaptivePeak = -16.0;
+        int seedIdx = 1;
+        foreach (var ps in samples)
+        {
+            var col = new byte[VoiceQualityReading.SpectrogramBins];
+            if (ps.Reading.IsVoiced)
+            {
+                // Shift timbre smoothly across the phrase so the spectrogram shows realistic formant/ring evolution.
+                double ringBoost = ps.TimeSeconds > 3.6 ? 0.32 : 0.14;
+                double[] phraseAmps = [1.0, 0.65, 0.42, 0.25, 0.15, ringBoost * 0.85, ringBoost, ringBoost * 0.80, ringBoost * 0.55, 0.08];
+                var frame = SynthFrame(ps.Reading.FrequencyHz, phraseAmps, 0.07, seedIdx++);
+                if (qAnalyzer.ComputeSpectrum(frame))
+                    qAnalyzer.FillSpectrogramColumn(col, ref adaptivePeak, 0.02);
+            }
+            specSlices.Add((ps.TimeSeconds, col));
+        }
+        win.Controller.Pitch.LoadSnapshotSpectrogram(specSlices);
+
+        double f0 = PitchMath.MidiToHz(68.05);
+        VoiceReferenceAnchor MakeAnchor(string name, string colorHex, double[] amps, double noise, int s)
+        {
+            var r = qAnalyzer.Analyze(SynthFrame(f0, amps, noise, s), f0, pitchClarity: noise > 0.3 ? 0.78 : 0.96);
+            return new VoiceReferenceAnchor { Name = name, ColorHex = colorHex, MelProfile = r.MelProfile, HnrDb = r.HnrDb, MeanPitchHz = f0, CentroidHz = r.CentroidHz, RingRatioDb = r.RingRatioDb };
+        }
+
+        var aChest = MakeAnchor("厚胸声", "#4AA3F0", [0.75, 1.00, 0.85, 0.58, 0.34, 0.18, 0.15, 0.10, 0.06], 0.05, 11);
+        var aHead = MakeAnchor("亮头声", "#F5B73B", [1.00, 0.15, 0.09, 0.07, 0.09, 0.20, 0.38, 0.42, 0.30, 0.16], 0.05, 12);
+        var aBreathy = MakeAnchor("气声", "#A485F5", [1.00, 0.18, 0.05], 0.52, 13);
+        var aMix = MakeAnchor("理想混声", "#3ECF8E", [0.95, 0.62, 0.38, 0.22, 0.14, 0.26, 0.34, 0.28, 0.19, 0.08], 0.06, 14);
+
+        // Live frame sits close to 理想混声 with slight bright lift.
+        var qReading = qAnalyzer.Analyze(SynthFrame(f0, [0.95, 0.54, 0.34, 0.20, 0.14, 0.28, 0.36, 0.30, 0.20, 0.09], 0.06, 15), f0, pitchClarity: 0.96);
+        win.Controller.Pitch.LoadSnapshotQuality(qReading);
+
+        var mirror = (VoiceQualityControl)win.FindName("VoiceQualityMirror");
+        var proj = PersonalReferenceProjection.Build([aChest, aHead, aBreathy, aMix]);
+        var liveProj = proj.Project(qReading.MelProfile, qReading.HnrDb);
+        var pChest = proj.Anchors[0];
+        var trail = Enumerable.Range(0, 14).Select(i =>
+        {
+            double u = i / 13.0;
+            return (pChest.X * (1 - u) * 0.55 + liveProj.X * (0.45 + 0.55 * u),
+                    pChest.Y * (1 - u) * 0.55 + liveProj.Y * (0.45 + 0.55 * u) - Math.Sin(u * Math.PI) * 0.12);
+        }).ToList();
+        mirror.LoadSnapshotAnchors([aChest, aHead, aBreathy, aMix], selectedId: aChest.Id, trail: trail);
 
         win.RefreshPitchUiForSnapshot();
     }
@@ -204,38 +253,48 @@ internal static class Snapshot
         var pitchPanel = (FrameworkElement)win.FindName("PitchPanelBorder");
         Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14-pitch-monitor-2x.png"));
 
-        // State 1d: Pitch Monitor + Real-Time Voice Quality Mirror expanded side-by-side (+ 2x close-up).
+        // State 1d: Pitch Monitor + Objective Acoustic Mirror (Spectrogram + 2D Personal Reference Map, + 2x close-up).
         win.SetVoiceQualityPanel(true, save: false);
+        var vqMirrorCtrl = (VoiceQualityControl)win.FindName("VoiceQualityMirror");
+        vqMirrorCtrl.ViewMode = VoiceMirrorViewMode.Spectrogram;
         win.RefreshPitchUiForSnapshot(backingPlayingOverride: false);
         await Task.Delay(200);
         AssertCaptureTransparency(win, "capture-pitch-quality-open");
         AssertPitchPanelInvariants(win, "capture-pitch-quality-open");
-        var vqMirror = (FrameworkElement)win.FindName("VoiceQualityMirror");
-        if (vqMirror.ActualWidth < 290)
-            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow: {vqMirror.ActualWidth:0}px");
+        if (vqMirrorCtrl.ActualWidth < 305)
+            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow: {vqMirrorCtrl.ActualWidth:0}px");
 
-        // Automated visual invariant: VoiceQualityMirror must render live harmonic stems (vocal blue + 2.5-4kHz ring gold).
+        // Automated visual invariant: Narrowband spectrogram must render bright thermal harmonic stripes (rose/amber/gold),
+        // and the right-side Personal Reference Map must render bright anchor/live pixels.
         var vqTrue = RenderTrueAlpha(rootEl, 1);
-        var vqr = vqMirror.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, vqMirror.ActualWidth, vqMirror.ActualHeight));
-        int vocalStemPx = 0, ringGoldPx = 0;
-        var vocRef = ThemeManager.CurrentVocal;
+        var vqr = vqMirrorCtrl.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, vqMirrorCtrl.ActualWidth, vqMirrorCtrl.ActualHeight));
+        int specWarmPx = 0, mapNodePx = 0;
+        double splitX = vqr.Left + vqr.Width * 0.56;
         for (int y = (int)vqr.Top + 26; y < (int)vqr.Bottom - 22; y += 2)
         {
-            for (int x = (int)vqr.Left + 12; x < (int)(vqr.Left + vqr.Width * 0.54); x += 2)
+            for (int x = (int)vqr.Left + 12; x < (int)splitX - 10; x += 2)
             {
                 var p = SamplePixel(vqTrue, x, y);
-                if (Math.Abs(p.R - vocRef.R) < 40 && Math.Abs(p.G - vocRef.G) < 40 && Math.Abs(p.B - vocRef.B) < 40)
-                    vocalStemPx++;
-                if (p.R > 200 && p.G > 140 && p.B < 90)
-                    ringGoldPx++;
+                if (p.R > 160 && (p.G > 60 || p.B > 80)) specWarmPx++;
+            }
+            for (int x = (int)splitX + 12; x < (int)vqr.Right - 12; x += 2)
+            {
+                var p = SamplePixel(vqTrue, x, y);
+                if (p.R > 140 || p.G > 140 || p.B > 180) mapNodePx++;
             }
         }
-        Log.Info($"snapshot voice-quality: width={vqr.Width:0} vocalStemPx={vocalStemPx} ringGoldPx={ringGoldPx}");
-        if (vocalStemPx < 15 || ringGoldPx < 10)
-            throw new InvalidOperationException($"VoiceQualityMirror harmonic stems did not render (vocalPx={vocalStemPx}, ringGoldPx={ringGoldPx})");
+        Log.Info($"snapshot voice-quality: width={vqr.Width:0} specWarmPx={specWarmPx} mapNodePx={mapNodePx}");
+        if (specWarmPx < 40 || mapNodePx < 15)
+            throw new InvalidOperationException($"VoiceQualityMirror spectrogram/map did not render (specWarmPx={specWarmPx}, mapNodePx={mapNodePx})");
 
         Save(RenderOverChecker(rootEl, 1), Path.Combine(outDir, "1d-capture-pitch-quality.png"));
         Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14b-pitch-quality-2x.png"));
+
+        // State 1e: Envelope Diff mode (Live vs selected reference anchor Δ dB overlay, + 2x close-up).
+        vqMirrorCtrl.ViewMode = VoiceMirrorViewMode.Envelope;
+        await Task.Delay(120);
+        Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14d-pitch-envelope-2x.png"));
+        vqMirrorCtrl.ViewMode = VoiceMirrorViewMode.Spectrogram;
 
         // State 1b: Capture Recording state (with pitch drawer open so red frame + live pitch pill + curve are all verified).
         win.SetRecordingUi(true);
@@ -257,8 +316,8 @@ internal static class Snapshot
         await Task.Delay(350);
         AssertCaptureTransparency(win, "capture-narrow-pitch");
         AssertPitchPanelInvariants(win, "capture-narrow-pitch");
-        if (vqMirror.ActualWidth < 280)
-            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow at 660px: {vqMirror.ActualWidth:0}px");
+        if (vqMirrorCtrl.ActualWidth < 305)
+            throw new InvalidOperationException($"VoiceQualityMirror squeezed too narrow at 660px: {vqMirrorCtrl.ActualWidth:0}px");
         Save(RenderOverChecker(rootEl, 1), Path.Combine(outDir, "2-capture-narrow-660.png"));
         Crop(RenderOverChecker(rootEl, 2), rootEl, topBar, Path.Combine(outDir, "4c-topbar-narrow-2x.png"));
         Crop(RenderOverChecker(rootEl, 2), rootEl, pitchPanel, Path.Combine(outDir, "14c-pitch-quality-narrow-2x.png"));

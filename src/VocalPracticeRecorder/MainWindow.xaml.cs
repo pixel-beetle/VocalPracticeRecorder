@@ -131,6 +131,8 @@ public partial class MainWindow : Window
         SetSidebar(_settings.SidebarOpen, save: false, resizeOutward: false);
         _pitchPanelHeight = Math.Clamp(_settings.PitchPanelHeight, PitchMinH, PitchMaxH);
         SetPitchPanel(_settings.PitchPanelOpen, save: false, resizeOutward: false);
+        VoiceQualityMirror.ConfigurePersistence(_settings.Persist);
+        VoiceQualityMirror.PromptRename = PromptVoiceAnchorName;
         SetVoiceQualityPanel(_settings.PitchQualityOpen, save: false);
         PinToggle.IsChecked = _settings.TopmostInCapture;
         Topmost = _settings.TopmostInCapture;
@@ -384,10 +386,10 @@ public partial class MainWindow : Window
         VoiceQualityDivider.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
         if (open)
         {
-            PitchCurveCol.Width = new GridLength(1.05, GridUnitType.Star);
-            PitchQualityCol.MinWidth = 290;
-            PitchQualityCol.MaxWidth = 480;
-            PitchQualityCol.Width = new GridLength(0.95, GridUnitType.Star);
+            PitchCurveCol.Width = new GridLength(0.95, GridUnitType.Star);
+            PitchQualityCol.MinWidth = 310;
+            PitchQualityCol.MaxWidth = 540;
+            PitchQualityCol.Width = new GridLength(1.05, GridUnitType.Star);
         }
         else
         {
@@ -410,6 +412,21 @@ public partial class MainWindow : Window
     private void SyncQualityAnalysisEnabled()
     {
         _controller.Pitch.QualityAnalysisEnabled = _pitchPanelOpen && _voiceQualityOpen && !IsEditorOpen;
+    }
+
+    private string? PromptVoiceAnchorName(string current, string title)
+    {
+        bool prevTopmost = Topmost;
+        Topmost = false;
+        try
+        {
+            var dlg = new RenameDialog(current, groupCount: 1, title: title) { Owner = this };
+            return dlg.ShowDialog() == true ? dlg.Value : null;
+        }
+        finally
+        {
+            Topmost = IsEditorOpen ? prevTopmost : _settings.TopmostInCapture;
+        }
     }
 
     private void UpdatePitchMaxHeight(double? windowHeightDip = null)

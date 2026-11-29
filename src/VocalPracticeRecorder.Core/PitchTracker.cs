@@ -43,6 +43,12 @@ public sealed class PitchTracker
     private VoiceQualityReading _latestQuality = VoiceQualityReading.Silent;
     private float[] _latestPeakHoldDb = [];
     private double _lastQualityTime = -10;
+    // Rolling 8-second narrowband spectrogram history (220 rows of 0..5.2 kHz per 20 ms frame, ~88 KB total).
+    private readonly byte[][] _specHistory;
+    private readonly double[] _specTimes;
+    private int _specHead;
+    private int _specCount;
+    private double _specAdaptivePeakDb = -20.0;
     private float[] _ring = [];
     private int _ringPos;
     private int _ringFilled;
@@ -68,7 +74,11 @@ public sealed class PitchTracker
 
     public PitchTracker()
     {
-        _history = new PitchSample[(int)Math.Ceiling(HistorySeconds / HopSeconds) + 16];
+        int cap = (int)Math.Ceiling(HistorySeconds / HopSeconds) + 16;
+        _history = new PitchSample[cap];
+        _specHistory = new byte[cap][];
+        for (int i = 0; i < cap; i++) _specHistory[i] = new byte[VoiceQualityReading.SpectrogramBins];
+        _specTimes = new double[cap];
     }
 
     /// <summary>Configures or resets the tracker for a newly opened microphone stream.</summary>
@@ -97,6 +107,9 @@ public sealed class PitchTracker
             _latestQuality = VoiceQualityReading.Silent;
             _latestPeakHoldDb = [];
             _lastQualityTime = -10;
+            _specHead = 0;
+            _specCount = 0;
+            _specAdaptivePeakDb = -20.0;
             int req = Math.Max(_detector.RequiredSamples, _qualityAnalyzer.WindowSize);
             _ring = new float[req];
             _linear = new float[req];
@@ -134,6 +147,8 @@ public sealed class PitchTracker
                     _qualitySmoother.Reset();
                     _latestQuality = VoiceQualityReading.Silent;
                     _latestPeakHoldDb = [];
+                    _specHead = 0;
+                    _specCount = 0;
                 }
             }
         }
@@ -178,6 +193,65 @@ public sealed class PitchTracker
             _latestQuality = reading;
             _latestPeakHoldDb = peakHoldDb ?? reading.HarmonicsDb;
             _lastQualityTime = _syntheticClock;
+        }
+    }
+
+    /// <summary>
+    /// Copies the rolling narrowband spectrogram over [now - windowSeconds, now] into a flat [cols * SpectrogramBins]
+    /// column-major buffer (col 0 = oldest left edge, col cols-1 = newest right edge; bin 0 = 0 Hz, bin N-1 = 5.2 kHz).
+    /// </summary>
+    public void CopySpectrogram(byte[] destFlat, int cols, double windowSeconds, out double nowSeconds)
+    {
+        int bins = VoiceQualityReading.SpectrogramBins;
+        if (cols <= 0 || destFlat.Length < cols * bins)
+        {
+            nowSeconds = CurrentTimeSeconds;
+            return;
+        }
+        Array.Clear(destFlat, 0, cols * bins);
+
+        lock (_lock)
+        {
+            nowSeconds = _useSyntheticClock
+                ? _syntheticClock
+                : (Stopwatch.GetTimestamp() - _clockStart) / (double)Stopwatch.Frequency;
+            if (_specCount == 0) return;
+
+            double tStart = nowSeconds - windowSeconds;
+            int cap = _specHistory.Length;
+            int start = (_specHead - _specCount + cap) % cap;
+            int cursor = 0;
+            for (int c = 0; c < cols; c++)
+            {
+                double tTarget = tStart + (c + 0.5) / cols * windowSeconds;
+                while (cursor + 1 < _specCount && _specTimes[(start + cursor + 1) % cap] <= tTarget)
+                    cursor++;
+
+                int idx = (start + cursor) % cap;
+                double dt = Math.Abs(_specTimes[idx] - tTarget);
+                if (dt <= 0.085)
+                    Array.Copy(_specHistory[idx], 0, destFlat, c * bins, bins);
+            }
+        }
+    }
+
+    /// <summary>Injects deterministic spectrogram slices for headless UI snapshot verification.</summary>
+    public void LoadSnapshotSpectrogram(IReadOnlyList<(double TimeSeconds, byte[] Column)> slices)
+    {
+        lock (_lock)
+        {
+            _specHead = 0;
+            _specCount = 0;
+            int cap = _specHistory.Length;
+            int bins = VoiceQualityReading.SpectrogramBins;
+            foreach (var (t, col) in slices)
+            {
+                Array.Clear(_specHistory[_specHead], 0, bins);
+                Array.Copy(col, 0, _specHistory[_specHead], 0, Math.Min(col.Length, bins));
+                _specTimes[_specHead] = t;
+                _specHead = (_specHead + 1) % cap;
+                if (_specCount < cap) _specCount++;
+            }
         }
     }
 
@@ -432,9 +506,21 @@ public sealed class PitchTracker
 
         if (_qualityEnabled && _qualityAnalyzer != null)
         {
-            if (emitted.IsVoiced)
+            // Run the 4096-pt Blackman FFT once per 20 ms frame for BOTH scrolling spectrogram (including breaths/onsets)
+            // and voiced harmonic + 32-band Mel fingerprint extraction.
+            bool hasEnergy = _qualityAnalyzer.ComputeSpectrum(windowSpan);
+            var col = _specHistory[_specHead];
+            if (hasEnergy)
+                _qualityAnalyzer.FillSpectrogramColumn(col, ref _specAdaptivePeakDb, HopSeconds);
+            else
+                Array.Clear(col, 0, col.Length);
+            _specTimes[_specHead] = now;
+            _specHead = (_specHead + 1) % _specHistory.Length;
+            if (_specCount < _specHistory.Length) _specCount++;
+
+            if (emitted.IsVoiced && hasEnergy)
             {
-                var rawQ = _qualityAnalyzer.Analyze(windowSpan, emitted.FrequencyHz, emitted.Clarity);
+                var rawQ = _qualityAnalyzer.AnalyzeFromComputedSpectrum(emitted.FrequencyHz, emitted.Clarity);
                 _latestQuality = _qualitySmoother.Update(rawQ, now, HopSeconds);
                 _latestPeakHoldDb = _qualitySmoother.CopyPeakHoldDb();
                 if (_latestQuality.IsVoiced) _lastQualityTime = now;

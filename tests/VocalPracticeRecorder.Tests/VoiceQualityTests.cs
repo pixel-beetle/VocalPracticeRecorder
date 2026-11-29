@@ -319,4 +319,149 @@ public sealed class VoiceQualityTests
         Assert.InRange(Math.Abs(qClean.Ring - qDry.Ring), 0, 0.15);
         Assert.InRange(Math.Abs(qClean.Weight - qDry.Weight), 0, 0.15);
     }
+
+    [Fact]
+    public void MelFingerprint_IsLoudnessInvariant_AndSeparatesChestBrightHeadAndBreathy()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        const double f0 = 392.0; // G4
+
+        var chest = SynthVoice(f0, 0.1, [0.75, 1.00, 0.85, 0.58, 0.32, 0.18, 0.14, 0.10, 0.06]);
+        var chestQuiet = chest.Select(x => x * 0.28f).ToArray(); // -11 dB quieter, identical timbre
+        var brightHead = SynthVoice(f0, 0.1, [1.00, 0.14, 0.08, 0.06, 0.08, 0.18, 0.38, 0.42, 0.30, 0.18]);
+        var breathy = SynthVoice(f0, 0.1, [1.00, 0.16, 0.04], noiseRms: 0.55);
+
+        var qChest = analyzer.Analyze(chest, f0);
+        var qQuiet = analyzer.Analyze(chestQuiet, f0);
+        var qHead = analyzer.Analyze(brightHead, f0);
+        var qBreathy = analyzer.Analyze(breathy, f0, pitchClarity: 0.78);
+
+        Assert.Equal(VoiceQualityReading.MelBandCount, qChest.MelProfile.Length);
+
+        double dLoudness = PersonalReferenceProjection.DistanceDb(qChest.MelProfile, qChest.HnrDb, qQuiet.MelProfile, qQuiet.HnrDb);
+        double dChestHead = PersonalReferenceProjection.DistanceDb(qChest.MelProfile, qChest.HnrDb, qHead.MelProfile, qHead.HnrDb);
+        double dHeadBreathy = PersonalReferenceProjection.DistanceDb(qHead.MelProfile, qHead.HnrDb, qBreathy.MelProfile, qBreathy.HnrDb);
+        double dChestBreathy = PersonalReferenceProjection.DistanceDb(qChest.MelProfile, qChest.HnrDb, qBreathy.MelProfile, qBreathy.HnrDb);
+
+        Assert.True(dLoudness < 0.35, $"Same voice at -11 dB should stay loudness-invariant, got {dLoudness:0.00} dB");
+        Assert.True(dChestHead > 6.0, $"Chest vs bright head must separate sharply in Mel space, got {dChestHead:0.00} dB");
+        Assert.True(dHeadBreathy > 5.5, $"Bright head vs breathy must separate sharply, got {dHeadBreathy:0.00} dB");
+        Assert.True(dChestBreathy > 7.0, $"Chest vs breathy must separate sharply, got {dChestBreathy:0.00} dB");
+    }
+
+    [Fact]
+    public void MelFingerprint_TrueEnvelope_StaysConsistentAcrossPitchesForSameFormantTimbre()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        // Same smooth vocal-tract formant envelope (chest peak around 750 Hz, gentle roll-off) sung at E4 (330 Hz) vs G#4 (415 Hz).
+        static double[] FormantAmps(double f0, bool brightHead)
+        {
+            var amps = new double[14];
+            for (int h = 1; h <= amps.Length; h++)
+            {
+                double f = h * f0;
+                if (brightHead)
+                {
+                    double ring = Math.Exp(-Math.Pow((f - 3100.0) / 700.0, 2));
+                    amps[h - 1] = (h == 1 ? 1.0 : 0.12 / h) + 0.38 * ring;
+                }
+                else
+                {
+                    double f1 = Math.Exp(-Math.Pow((f - 720.0) / 420.0, 2));
+                    amps[h - 1] = 0.35 / Math.Pow(h, 0.8) + 0.75 * f1;
+                }
+            }
+            return amps;
+        }
+
+        var chestE4 = analyzer.Analyze(SynthVoice(329.63, 0.1, FormantAmps(329.63, false)), 329.63);
+        var chestGs4 = analyzer.Analyze(SynthVoice(415.30, 0.1, FormantAmps(415.30, false)), 415.30);
+        var headGs4 = analyzer.Analyze(SynthVoice(415.30, 0.1, FormantAmps(415.30, true)), 415.30);
+
+        double sameTimbreDiffPitch = PersonalReferenceProjection.DistanceDb(chestE4.MelProfile, chestE4.HnrDb, chestGs4.MelProfile, chestGs4.HnrDb);
+        double diffTimbreSamePitch = PersonalReferenceProjection.DistanceDb(chestGs4.MelProfile, chestGs4.HnrDb, headGs4.MelProfile, headGs4.HnrDb);
+
+        Assert.True(sameTimbreDiffPitch < diffTimbreSamePitch * 0.55,
+            $"True envelope should keep same timbre across pitches ({sameTimbreDiffPitch:0.0} dB) far closer than different timbre ({diffTimbreSamePitch:0.0} dB)");
+    }
+
+    [Fact]
+    public void PersonalReferenceProjection_4Anchors_RoundTripsExactPositionsAnd2AnchorOffAxisDrift()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        const double f0 = 392.0;
+
+        VoiceReferenceAnchor MakeAnchor(string name, double[] amps, double noise = 0)
+        {
+            var q = analyzer.Analyze(SynthVoice(f0, 0.1, amps, noise), f0, pitchClarity: noise > 0.3 ? 0.78 : 0.96);
+            return new VoiceReferenceAnchor { Name = name, MelProfile = q.MelProfile, HnrDb = q.HnrDb, MeanPitchHz = f0, CentroidHz = q.CentroidHz };
+        }
+
+        var aChest = MakeAnchor("厚胸声", [0.75, 1.0, 0.85, 0.58, 0.32, 0.18, 0.14, 0.10]);
+        var aHead = MakeAnchor("亮头声", [1.0, 0.14, 0.08, 0.06, 0.08, 0.18, 0.38, 0.42, 0.30]);
+        var aBreathy = MakeAnchor("气声", [1.0, 0.16, 0.04], noise: 0.55);
+        var aMix = MakeAnchor("理想混声", [0.95, 0.62, 0.38, 0.24, 0.16, 0.24, 0.30, 0.24, 0.16]);
+
+        // 4-anchor exact 2D PCA map round-trip.
+        var proj4 = PersonalReferenceProjection.Build([aChest, aHead, aBreathy, aMix]);
+        Assert.Equal(4, proj4.Count);
+        for (int i = 0; i < 4; i++)
+        {
+            var pa = proj4.Anchors[i];
+            var live = proj4.Project(pa.Anchor.MelProfile, pa.Anchor.HnrDb);
+            Assert.True(live.IsValid);
+            Assert.Equal(i, live.NearestIndex);
+            Assert.True(live.NearestDistanceDb < 0.01);
+            Assert.InRange(Math.Abs(live.X - pa.X), 0, 1e-4);
+            Assert.InRange(Math.Abs(live.Y - pa.Y), 0, 1e-4);
+        }
+
+        // 2-anchor map (厚胸声 <-> 亮头声): projecting 气声 must visibly lift off-axis!
+        var proj2 = PersonalReferenceProjection.Build([aChest, aHead]);
+        var off = proj2.Project(aBreathy.MelProfile, aBreathy.HnrDb);
+        Assert.True(off.IsValid);
+        Assert.True(off.OffAxisDistanceDb > 4.0, $"Third timbre should show off-axis distance > 4 dB, got {off.OffAxisDistanceDb:0.0}");
+        Assert.True(off.Y < -0.15, $"Off-axis timbre should lift visually off the 2-anchor axis, got Y={off.Y:0.00}");
+    }
+
+    [Fact]
+    public void VoiceAnchorSampler_IgnoresSilenceAndCapturesAverageAnchor()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        var q = analyzer.Analyze(SynthVoice(440.0, 0.1, [1.0, 0.55, 0.32, 0.20, 0.14, 0.25, 0.28]), 440.0);
+
+        var sampler = new VoiceAnchorSampler();
+        sampler.Start();
+        Assert.Null(sampler.Push(VoiceQualityReading.Silent, "测试", "#4AA3F0"));
+        Assert.Equal(0.0, sampler.Progress);
+
+        VoiceReferenceAnchor? captured = null;
+        for (int i = 0; i < VoiceAnchorSampler.TargetFrames; i++)
+            captured = sampler.Push(q, "理想混声", "#3ECF8E");
+
+        Assert.NotNull(captured);
+        Assert.False(sampler.IsActive);
+        Assert.Equal("理想混声", captured!.Name);
+        Assert.True(PersonalReferenceProjection.DistanceDb(captured.MelProfile, captured.HnrDb, q.MelProfile, q.HnrDb) < 0.2);
+    }
+
+    [Fact]
+    public void SpectrogramSlice_ShowsSharpHarmonicPeaksAndDarkInterHarmonicValleys()
+    {
+        var analyzer = new VoiceQualityAnalyzer(Sr);
+        var tone = SynthVoice(440.0, 0.1, [1.0, 0.70, 0.50, 0.35, 0.25, 0.30, 0.28]);
+        Assert.True(analyzer.ComputeSpectrum(tone));
+
+        var col = new byte[VoiceQualityReading.SpectrogramBins];
+        double refPeak = -20.0;
+        analyzer.FillSpectrogramColumn(col, ref refPeak);
+
+        int RowOf(double hz) => Math.Clamp((int)Math.Round(hz / VoiceQualityReading.SpectrogramMaxHz * col.Length), 0, col.Length - 1);
+        byte MaxAround(double hz) => Math.Max(col[RowOf(hz)], Math.Max(col[Math.Max(0, RowOf(hz) - 1)], col[Math.Min(col.Length - 1, RowOf(hz) + 1)]));
+
+        Assert.True(MaxAround(440.0) > 200, $"H1 peak should be bright, got {MaxAround(440.0)}");
+        Assert.True(MaxAround(880.0) > 160, $"H2 peak should be bright, got {MaxAround(880.0)}");
+        Assert.True(MaxAround(2640.0) > 120, $"H6 (2.64 kHz) ring peak should be bright, got {MaxAround(2640.0)}");
+        Assert.True(col[RowOf(660.0)] < 60, $"Inter-harmonic valley at 660 Hz should stay dark, got {col[RowOf(660.0)]}");
+    }
 }

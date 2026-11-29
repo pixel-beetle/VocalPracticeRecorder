@@ -1,25 +1,37 @@
 using System.Globalization;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using VocalPracticeRecorder.Core;
 
 namespace VocalPracticeRecorder.Views;
 
+/// <summary>Left-pane display mode of the objective acoustic mirror.</summary>
+public enum VoiceMirrorViewMode
+{
+    Spectrogram, // 6-second scrolling narrowband spectrogram (0..5.2 kHz)
+    Envelope,    // Live vs selected reference anchor Mel spectral envelope (Δ dB diff)
+}
+
 /// <summary>
-/// Real-time vocal quality &amp; harmonic composition mirror ("音质镜") docked beside the scrolling pitch curve.
-/// Left pane: pitch-synchronous harmonic comb (0-5 kHz) with 2.5-4 kHz Ring zone, inter-harmonic breath floor,
-/// and gentle peak-hold decay. Right pane: 3 physical muscle-lever gauges (闭合 / 厚薄 / 穿透) + 4-band makeup bar.
-/// Click anywhere on the mirror while voiced to freeze/unfreeze the current frame for close inspection.
+/// Objective acoustic data &amp; personal reference frame panel ("音质镜"):
+/// - Zero heuristic voice-type classification; gives raw zero-loss visual data + user-calibrated reference space.
+/// - Left pane: 6 s scrolling narrowband spectrogram (0..5.2 kHz, peak-preserving) OR live-vs-reference Mel envelope diff.
+/// - Right pane: 2D PCA Personal Reference Map calibrated from user's own vocal anchors (+ 采样) + objective telemetry (HNR / Centroid / Ring dB).
 /// </summary>
 public sealed class VoiceQualityControl : FrameworkElement
 {
-    private const double MinDb = -44.0;
+    private const double WindowSeconds = 6.0;
+    private const int SpecCols = 240;
+    private const int SpecRows = VoiceQualityReading.SpectrogramBins; // 220
     private const double MaxFreqHz = 5000.0;
     private const double RingLoHz = 2500.0;
     private const double RingHiHz = 4000.0;
     private const double TopPad = 6;
-    private const double BottomPad = 8; // keep clear of the 6px native bottom resize edge
+    private const double BottomPad = 8; // keep clear of 6px native bottom resize edge
+    private const int MaxTrailPoints = 28;
 
     private static readonly Typeface UiTypeface = new(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
     private static readonly Typeface UiSemiBold = new(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
@@ -27,65 +39,132 @@ public sealed class VoiceQualityControl : FrameworkElement
 
     private static readonly SolidColorBrush BgBrush = Freeze(Color.FromRgb(0x16, 0x19, 0x20));
     private static readonly SolidColorBrush PlotBgBrush = Freeze(Color.FromRgb(0x12, 0x15, 0x1B));
-    private static readonly SolidColorBrush TextBrush = Freeze(Color.FromRgb(0xDC, 0xE2, 0xEC));
-    private static readonly SolidColorBrush SubtleBrush = Freeze(Color.FromRgb(0x88, 0x90, 0x9E));
-    private static readonly SolidColorBrush MutedBrush = Freeze(Color.FromRgb(0x55, 0x5D, 0x6A));
-    private static readonly SolidColorBrush TrackBgBrush = Freeze(Color.FromRgb(0x26, 0x2B, 0x35));
-    private static readonly SolidColorBrush SweetZoneBrush = Freeze(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush WhiteCoreBrush = Freeze(Color.FromArgb(0xF0, 0xFF, 0xFF, 0xFF));
-
-    private static readonly Color RingGoldColor = Color.FromRgb(0xF5, 0xB7, 0x3B);
-    private static readonly Color CleanGreenColor = Color.FromRgb(0x3E, 0xCF, 0x8E);
-    private static readonly Color WarmTightColor = Color.FromRgb(0xF0, 0x8A, 0x54);
-    private static readonly Color BreathySlateColor = Color.FromRgb(0x7E, 0x90, 0xA8);
-    private static readonly Color HighHarmColor = Color.FromRgb(0x9E, 0xAB, 0xC4);
-    private static readonly Color MidBandColor = Color.FromRgb(0x6D, 0x9F, 0xEA);
-
-    private static readonly SolidColorBrush RingZoneFill = Freeze(Color.FromArgb(0x18, 0xF5, 0xB7, 0x3B));
-    private static readonly SolidColorBrush RingGoldBrush = Freeze(RingGoldColor);
-    private static readonly SolidColorBrush CleanGreenBrush = Freeze(CleanGreenColor);
-    private static readonly SolidColorBrush WarmTightBrush = Freeze(WarmTightColor);
-    private static readonly SolidColorBrush BreathySlateBrush = Freeze(BreathySlateColor);
-    private static readonly SolidColorBrush HighHarmBrush = Freeze(HighHarmColor);
-    private static readonly SolidColorBrush MidBandBrush = Freeze(MidBandColor);
-    private static readonly SolidColorBrush NoiseAreaBrush = Freeze(Color.FromArgb(0x38, 0x98, 0xA4, 0xB6));
-    private static readonly SolidColorBrush PeakHoldBrush = Freeze(Color.FromArgb(0x85, 0xFF, 0xFF, 0xFF));
-    private static readonly SolidColorBrush BleedBadgeBg = Freeze(Color.FromArgb(0x2A, 0xF5, 0xB7, 0x3B));
+    private static readonly SolidColorBrush PillBgBrush = Freeze(Color.FromRgb(0x20, 0x24, 0x2E));
+    private static readonly SolidColorBrush PillHoverBrush = Freeze(Color.FromRgb(0x2B, 0x31, 0x3E));
+    private static readonly SolidColorBrush LabelBackingBrush = Freeze(Color.FromArgb(0xB8, 0x12, 0x15, 0x1B));
+    private static readonly SolidColorBrush TextBrush = Freeze(Color.FromRgb(0xE2, 0xE7, 0xF0));
+    private static readonly SolidColorBrush SubtleBrush = Freeze(Color.FromRgb(0x8C, 0x94, 0xA4));
+    private static readonly SolidColorBrush MutedBrush = Freeze(Color.FromRgb(0x5B, 0x63, 0x72));
+    private static readonly SolidColorBrush WhiteCoreBrush = Freeze(Color.FromArgb(0xF2, 0xFF, 0xFF, 0xFF));
+    private static readonly SolidColorBrush RingZoneFill = Freeze(Color.FromArgb(0x14, 0xF5, 0xB7, 0x3B));
+    private static readonly SolidColorBrush RingHintBrush = Freeze(Color.FromArgb(0xB8, 0xF5, 0xB7, 0x3B));
+    private static readonly SolidColorBrush BleedBadgeBg = Freeze(Color.FromArgb(0x2C, 0xF5, 0xB7, 0x3B));
     private static readonly SolidColorBrush BleedBadgeText = Freeze(Color.FromRgb(0xF5, 0xC4, 0x5E));
+    private static readonly SolidColorBrush SamplingAmberBrush = Freeze(Color.FromRgb(0xF5, 0xB7, 0x3B));
+    private static readonly SolidColorBrush DiffPosBrush = Freeze(Color.FromArgb(0x36, 0x3E, 0xCF, 0x8E));
+    private static readonly SolidColorBrush DiffNegBrush = Freeze(Color.FromArgb(0x36, 0xF0, 0x6E, 0x6E));
 
-    private static readonly Pen DividerPen = Freeze(new Pen(Freeze(Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF)), 1));
-    private static readonly Pen PlotBorderPen = Freeze(new Pen(Freeze(Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF)), 1));
-    private static readonly Pen GridPen = Freeze(new Pen(Freeze(Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF)), 1));
-    private static readonly Pen RingZoneEdgePen = Freeze(new Pen(Freeze(Color.FromArgb(0x36, 0xF5, 0xB7, 0x3B)), 1) { DashStyle = DashStyles.Dash });
-    private static readonly Pen NoiseStrokePen = Freeze(new Pen(Freeze(Color.FromArgb(0x70, 0xA0, 0xAC, 0xBE)), 1));
-    private static readonly Pen EnvelopePen = Freeze(new Pen(Freeze(Color.FromArgb(0x72, 0xE6, 0xEE, 0xFA)), 1.25) { LineJoin = PenLineJoin.Round });
+    private static readonly Pen DividerPen = Freeze(new Pen(Freeze(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)), 1));
+    private static readonly Pen PlotBorderPen = Freeze(new Pen(Freeze(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)), 1));
+    private static readonly Pen PillBorderPen = Freeze(new Pen(Freeze(Color.FromArgb(0x2A, 0xFF, 0xFF, 0xFF)), 1));
+    private static readonly Pen GridPen = Freeze(new Pen(Freeze(Color.FromArgb(0x16, 0xFF, 0xFF, 0xFF)), 1));
+    private static readonly Pen CrosshairPen = Freeze(new Pen(Freeze(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF)), 1) { DashStyle = DashStyles.Dash });
+    private static readonly Pen RingGuidePen = Freeze(new Pen(Freeze(Color.FromArgb(0x52, 0xF5, 0xB7, 0x3B)), 1) { DashStyle = DashStyles.Dash });
+    private static readonly Pen TetherPen = Freeze(new Pen(Freeze(Color.FromArgb(0x46, 0xFF, 0xFF, 0xFF)), 1) { DashStyle = DashStyles.Dot });
+    private static readonly Pen SelectionRingPen = Freeze(new Pen(WhiteCoreBrush, 1.8));
+    private static readonly Pen ZeroDbPen = Freeze(new Pen(Freeze(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)), 1) { DashStyle = DashStyles.Dash });
 
-    // Dynamic theme-synced brushes (updated whenever user edits colors in Settings).
+    // 256-entry perceptually uniform dark-slate -> indigo -> rose -> amber -> warm-white spectrogram LUT (BGRA).
+    private static readonly uint[] SpecLut = BuildSpectrogramLut();
+
+    // Dynamic theme-synced brushes.
     private SolidColorBrush _vocalBrush = Freeze(ThemeManager.CurrentVocal);
-    private SolidColorBrush _vocalCapBrush = Freeze(Lighten(ThemeManager.CurrentVocal, 0.35));
+    private Pen _vocalEnvPen = Freeze(new Pen(Freeze(ThemeManager.CurrentVocal), 2.0) { LineJoin = PenLineJoin.Round });
+    private SolidColorBrush _accentBrush = Freeze(ThemeManager.CurrentAccent);
     private SolidColorBrush _accentSoftBg = Freeze(Color.FromArgb(0x2E, ThemeManager.CurrentAccent.R, ThemeManager.CurrentAccent.G, ThemeManager.CurrentAccent.B));
+    private Pen _accentSoftBorder = Freeze(new Pen(Freeze(Color.FromArgb(0x7A, ThemeManager.CurrentAccent.R, ThemeManager.CurrentAccent.G, ThemeManager.CurrentAccent.B)), 1));
     private SolidColorBrush _accentSoftText = Freeze(Lighten(ThemeManager.CurrentAccent, 0.42));
 
+    // Spectrogram bitmap buffers (reused with zero per-frame heap allocation).
+    private readonly byte[] _specColumns = new byte[SpecCols * SpecRows];
+    private readonly uint[] _specPixels = new uint[SpecCols * SpecRows];
+    private readonly WriteableBitmap _specBitmap = new(SpecCols, SpecRows, 96, 96, PixelFormats.Bgra32, null);
+
+    // Personal reference anchor state.
+    private readonly List<VoiceReferenceAnchor> _anchors = [];
+    private PersonalReferenceProjection _projection = PersonalReferenceProjection.Empty;
+    private readonly VoiceAnchorSampler _sampler = new();
+    private string? _selectedAnchorId;
+    private bool _persistAnchors = true;
+    private bool _anchorsLoaded;
+
+    // Live state & smooth trajectory trail on the 2D reference map.
     private VoiceQualityReading _live = VoiceQualityReading.Silent;
-    private float[] _peakHoldDb = [];
+    private ProjectedLiveVoice _projectedLive;
+    private readonly List<(double X, double Y)> _trail = new(MaxTrailPoints + 2);
     private bool _backingPlaying;
     private bool _frozen;
+    private VoiceMirrorViewMode _viewMode = VoiceMirrorViewMode.Spectrogram;
+
+    // Interactive hit-test regions updated during OnRender.
+    private Rect _specTabRect;
+    private Rect _envTabRect;
+    private Rect _leftPlotRect;
+    private Rect _sampleBtnRect;
+    private Rect _mapPlotRect;
+    private readonly List<(string AnchorId, Point Center)> _anchorHits = [];
+    private string? _hoveredControl;
+
+    public VoiceMirrorViewMode ViewMode
+    {
+        get => _viewMode;
+        set { _viewMode = value; InvalidateVisual(); }
+    }
 
     public bool IsFrozen => _frozen;
+    public IReadOnlyList<VoiceReferenceAnchor> Anchors => _anchors;
+
+    /// <summary>Optional host callback used when prompting for an anchor name (handles Topmost cleanly).</summary>
+    public Func<string, string, string?>? PromptRename { get; set; }
 
     public VoiceQualityControl()
     {
         ClipToBounds = true;
         SnapsToDevicePixels = true;
-        Cursor = Cursors.Hand;
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
+    }
+
+    /// <summary>Configures whether anchor edits persist to %APPDATA% (false in headless snapshot runs).</summary>
+    public void ConfigurePersistence(bool persist)
+    {
+        _persistAnchors = persist;
+        if (persist && !_anchorsLoaded)
+        {
+            _anchorsLoaded = true;
+            _anchors.Clear();
+            _anchors.AddRange(VoiceReferenceStore.Load());
+            RebuildProjection();
+        }
+    }
+
+    /// <summary>Injects deterministic anchors (and optional live trail) for headless snapshot verification.</summary>
+    public void LoadSnapshotAnchors(IReadOnlyList<VoiceReferenceAnchor> anchors, string? selectedId = null, IReadOnlyList<(double X, double Y)>? trail = null)
+    {
+        _persistAnchors = false;
+        _anchorsLoaded = true;
+        _anchors.Clear();
+        _anchors.AddRange(anchors);
+        _selectedAnchorId = selectedId ?? _anchors.FirstOrDefault()?.Id;
+        RebuildProjection();
+        _trail.Clear();
+        if (trail != null) _trail.AddRange(trail);
+        if (_live.IsVoiced && _live.MelProfile.Length == VoiceQualityReading.MelBandCount)
+            _projectedLive = _projection.Project(_live.MelProfile, _live.HnrDb);
+        InvalidateVisual();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         RefreshThemeBrushes();
         ThemeManager.ThemeChanged += OnThemeChanged;
+        if (_persistAnchors && !_anchorsLoaded)
+        {
+            _anchorsLoaded = true;
+            _anchors.Clear();
+            _anchors.AddRange(VoiceReferenceStore.Load());
+            RebuildProjection();
+        }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -104,44 +183,272 @@ public sealed class VoiceQualityControl : FrameworkElement
         var voc = ThemeManager.CurrentVocal;
         var acc = ThemeManager.CurrentAccent;
         _vocalBrush = Freeze(voc);
-        _vocalCapBrush = Freeze(Lighten(voc, 0.35));
+        _vocalEnvPen = Freeze(new Pen(_vocalBrush, 2.0) { LineJoin = PenLineJoin.Round });
+        _accentBrush = Freeze(acc);
         _accentSoftBg = Freeze(Color.FromArgb(0x2E, acc.R, acc.G, acc.B));
+        _accentSoftBorder = Freeze(new Pen(Freeze(Color.FromArgb(0x7A, acc.R, acc.G, acc.B)), 1));
         _accentSoftText = Freeze(Lighten(acc, 0.42));
     }
 
-    /// <summary>Pulls the latest smoothed quality reading from <paramref name="tracker"/> and queues a redraw.</summary>
+    /// <summary>Pulls live spectrogram, Mel envelope, and reference map projection from <paramref name="tracker"/>.</summary>
     public void UpdateFrom(PitchTracker tracker, bool backingPlaying)
     {
         _backingPlaying = backingPlaying;
         if (!_frozen)
         {
-            _live = tracker.GetLiveQuality(out _peakHoldDb);
+            _live = tracker.GetLiveQuality(out _);
+            tracker.CopySpectrogram(_specColumns, SpecCols, WindowSeconds, out _);
+            UpdateSpectrogramBitmap();
+
+            if (_sampler.IsActive && _live.IsVoiced)
+            {
+                string? replaceId = _sampler.ReplaceAnchorId;
+                var existing = replaceId != null ? _anchors.FirstOrDefault(a => a.Id == replaceId) : null;
+                string defaultName = existing?.Name ?? $"参照 {_anchors.Count + 1}";
+                string colorHex = existing?.ColorHex ?? VoiceReferenceStore.Palette[_anchors.Count % VoiceReferenceStore.Palette.Length];
+
+                var done = _sampler.Push(_live, defaultName, colorHex);
+                if (done != null)
+                {
+                    CompleteAnchorCapture(done, isReplacement: existing != null);
+                }
+            }
+
+            if (_live.IsVoiced && _live.MelProfile.Length == VoiceQualityReading.MelBandCount && _projection.Count > 0)
+            {
+                _projectedLive = _projection.Project(_live.MelProfile, _live.HnrDb);
+                if (_projectedLive.IsValid)
+                {
+                    _trail.Add((_projectedLive.X, _projectedLive.Y));
+                    if (_trail.Count > MaxTrailPoints) _trail.RemoveAt(0);
+                }
+            }
+            else
+            {
+                _projectedLive = default;
+                if (_trail.Count > 0) _trail.RemoveAt(0);
+            }
         }
         InvalidateVisual();
     }
 
-    /// <summary>Sets freeze state programmatically (e.g. reset when collapsing or for snapshot verification).</summary>
     public void SetFrozen(bool frozen)
     {
-        _frozen = frozen && _live.IsVoiced;
+        _frozen = frozen;
+        if (!frozen) _sampler.Cancel();
         InvalidateVisual();
+    }
+
+    private void CompleteAnchorCapture(VoiceReferenceAnchor anchor, bool isReplacement)
+    {
+        if (isReplacement)
+        {
+            int idx = _anchors.FindIndex(a => a.Id == anchor.Id);
+            if (idx >= 0) _anchors[idx] = anchor;
+        }
+        else
+        {
+            // Prompt immediately with a crisp default name so the singer can type "胸声" + Enter or just hit Enter.
+            if (PromptRename != null)
+            {
+                string? chosen = PromptRename(anchor.Name, "命名这个发声参照");
+                if (!string.IsNullOrWhiteSpace(chosen)) anchor.Name = chosen.Trim();
+            }
+            _anchors.Add(anchor);
+        }
+        _selectedAnchorId = anchor.Id;
+        RebuildProjection();
+        SaveAnchors();
+    }
+
+    private void RebuildProjection()
+    {
+        _projection = PersonalReferenceProjection.Build(_anchors);
+        if (_selectedAnchorId == null || _anchors.All(a => a.Id != _selectedAnchorId))
+            _selectedAnchorId = _anchors.FirstOrDefault()?.Id;
+        _trail.Clear();
+    }
+
+    private void SaveAnchors() => VoiceReferenceStore.Save(_anchors, _persistAnchors);
+
+    private void UpdateSpectrogramBitmap()
+    {
+        // Row 0 in bitmap is top (highest frequency = 5.2 kHz), row SpecRows-1 is bottom (0 Hz).
+        for (int c = 0; c < SpecCols; c++)
+        {
+            int colBase = c * SpecRows;
+            for (int r = 0; r < SpecRows; r++)
+            {
+                byte v = _specColumns[colBase + r];
+                int y = SpecRows - 1 - r;
+                _specPixels[y * SpecCols + c] = SpecLut[v];
+            }
+        }
+        _specBitmap.WritePixels(new Int32Rect(0, 0, SpecCols, SpecRows), _specPixels, SpecCols * 4, 0);
+    }
+
+    // ---------------- Mouse Interactions ----------------
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        var p = e.GetPosition(this);
+        string? hover = null;
+        if (_specTabRect.Contains(p)) hover = "spec";
+        else if (_envTabRect.Contains(p)) hover = "env";
+        else if (_sampleBtnRect.Contains(p)) hover = "sample";
+        else if (HitAnchor(p) != null) hover = "anchor";
+        else if (_leftPlotRect.Contains(p)) hover = "plot";
+
+        Cursor = hover != null ? Cursors.Hand : Cursors.Arrow;
+        if (hover != _hoveredControl)
+        {
+            _hoveredControl = hover;
+            InvalidateVisual();
+        }
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e)
+    {
+        if (_hoveredControl != null)
+        {
+            _hoveredControl = null;
+            InvalidateVisual();
+        }
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
-        if (_frozen)
+        var p = e.GetPosition(this);
+        if (_specTabRect.Contains(p))
         {
-            _frozen = false;
+            _viewMode = VoiceMirrorViewMode.Spectrogram;
             InvalidateVisual();
             e.Handled = true;
+            return;
         }
-        else if (_live.IsVoiced)
+        if (_envTabRect.Contains(p))
         {
-            _frozen = true;
+            _viewMode = VoiceMirrorViewMode.Envelope;
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+        if (_sampleBtnRect.Contains(p))
+        {
+            if (_sampler.IsActive) _sampler.Cancel();
+            else
+            {
+                _frozen = false;
+                _sampler.Start();
+            }
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+
+        string? hitId = HitAnchor(p);
+        if (hitId != null)
+        {
+            _selectedAnchorId = hitId;
+            if (e.ClickCount == 2) RenameAnchor(hitId);
+            InvalidateVisual();
+            e.Handled = true;
+            return;
+        }
+
+        if (_leftPlotRect.Contains(p))
+        {
+            _frozen = !_frozen;
             InvalidateVisual();
             e.Handled = true;
         }
     }
+
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        var p = e.GetPosition(this);
+        if (!_mapPlotRect.Contains(p) && !_sampleBtnRect.Contains(p)) return;
+
+        string? hitId = HitAnchor(p);
+        var menu = new ContextMenu();
+
+        if (hitId != null)
+        {
+            var anchor = _anchors.FirstOrDefault(a => a.Id == hitId);
+            if (anchor != null)
+            {
+                _selectedAnchorId = hitId;
+                var miRename = new MenuItem { Header = $"重命名「{anchor.Name}」…" };
+                miRename.Click += (_, _) => RenameAnchor(hitId);
+                var miResample = new MenuItem { Header = $"重新采样覆盖「{anchor.Name}」" };
+                miResample.Click += (_, _) => { _frozen = false; _sampler.Start(hitId); InvalidateVisual(); };
+                var miDelete = new MenuItem { Header = $"删除「{anchor.Name}」" };
+                miDelete.Click += (_, _) => DeleteAnchor(hitId);
+                menu.Items.Add(miRename);
+                menu.Items.Add(miResample);
+                menu.Items.Add(miDelete);
+                menu.Items.Add(new Separator());
+            }
+        }
+
+        var miAdd = new MenuItem { Header = "+ 采样新参照" };
+        miAdd.Click += (_, _) => { _frozen = false; _sampler.Start(); InvalidateVisual(); };
+        menu.Items.Add(miAdd);
+
+        if (_anchors.Count > 0)
+        {
+            var miClear = new MenuItem { Header = "清空全部参照" };
+            miClear.Click += (_, _) =>
+            {
+                _anchors.Clear();
+                _selectedAnchorId = null;
+                _sampler.Cancel();
+                RebuildProjection();
+                SaveAnchors();
+                InvalidateVisual();
+            };
+            menu.Items.Add(miClear);
+        }
+
+        menu.PlacementTarget = this;
+        menu.IsOpen = true;
+        e.Handled = true;
+    }
+
+    private string? HitAnchor(Point p)
+    {
+        string? best = null;
+        double bestD = 15.0;
+        foreach (var (id, c) in _anchorHits)
+        {
+            double d = (p - c).Length;
+            if (d < bestD) { bestD = d; best = id; }
+        }
+        return best;
+    }
+
+    private void RenameAnchor(string id)
+    {
+        var anchor = _anchors.FirstOrDefault(a => a.Id == id);
+        if (anchor == null || PromptRename == null) return;
+        string? next = PromptRename(anchor.Name, "重命名发声参照");
+        if (string.IsNullOrWhiteSpace(next)) return;
+        anchor.Name = next.Trim();
+        SaveAnchors();
+        InvalidateVisual();
+    }
+
+    private void DeleteAnchor(string id)
+    {
+        int idx = _anchors.FindIndex(a => a.Id == id);
+        if (idx < 0) return;
+        _anchors.RemoveAt(idx);
+        RebuildProjection();
+        SaveAnchors();
+        InvalidateVisual();
+    }
+
+    // ---------------- Rendering ----------------
 
     protected override void OnRender(DrawingContext dc)
     {
@@ -151,194 +458,204 @@ public sealed class VoiceQualityControl : FrameworkElement
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         dc.DrawRectangle(BgBrush, null, new Rect(0, 0, w, h));
 
-        // Split proportionally while guaranteeing readable width for both harmonic spectrum and 3-lever gauges.
-        double gaugeW = Math.Clamp(Math.Round(w * 0.44), 146, 224);
-        double specW = Math.Max(110, w - gaugeW);
+        double mapW = Math.Clamp(Math.Round(w * 0.43), 148, 232);
+        double specW = Math.Max(120, w - mapW);
 
-        DrawHarmonicPane(dc, 0, specW, h, dpi);
+        DrawLeftPane(dc, 0, specW, h, dpi);
         dc.DrawLine(DividerPen, new Point(specW, TopPad), new Point(specW, h - BottomPad));
-        DrawGaugesPane(dc, specW, gaugeW, h, dpi);
+        DrawReferencePane(dc, specW, mapW, h, dpi);
     }
 
-    private void DrawHarmonicPane(DrawingContext dc, double x0, double w, double h, double dpi)
+    private void DrawLeftPane(DrawingContext dc, double x0, double w, double h, double dpi)
     {
         double padL = 10, padR = 9;
         double headerY = TopPad;
 
-        // Header row: title left, status badge right (frozen OR live speaker-bleed warning).
-        var titleFt = MakeText("谐波谱", 10.5, UiSemiBold, SubtleBrush, dpi);
-        dc.DrawText(titleFt, new Point(x0 + padL, headerY));
+        // Compact segmented mode toggle: 语图 | 包络
+        double tabX = x0 + padL;
+        _specTabRect = DrawHeaderPill(dc, tabX, headerY, "语图", active: _viewMode == VoiceMirrorViewMode.Spectrogram, hovered: _hoveredControl == "spec", dpi);
+        _envTabRect = DrawHeaderPill(dc, _specTabRect.Right + 4, headerY, "包络", active: _viewMode == VoiceMirrorViewMode.Envelope, hovered: _hoveredControl == "env", dpi);
 
+        // Right-side status badge (frozen / speaker bleed / fundamental Hz or active comparison anchor).
         if (_frozen)
         {
-            var tagFt = MakeText("已定格", 9.5, UiSemiBold, _accentSoftText, dpi);
-            double bw = tagFt.Width + 10, bh = 15;
-            double bx = x0 + w - padR - bw;
-            dc.DrawRoundedRectangle(_accentSoftBg, null, new Rect(bx, headerY, bw, bh), 4, 4);
-            dc.DrawText(tagFt, new Point(bx + 5, headerY + (bh - tagFt.Height) * 0.5 - 0.5));
+            DrawStatusBadge(dc, x0 + w - padR, headerY, "已定格", _accentSoftBg, _accentSoftText, dpi);
         }
         else if (_backingPlaying)
         {
-            var tagFt = MakeText("伴奏中", 9.5, UiTypeface, BleedBadgeText, dpi);
-            double bw = tagFt.Width + 10, bh = 15;
-            double bx = x0 + w - padR - bw;
-            dc.DrawRoundedRectangle(BleedBadgeBg, null, new Rect(bx, headerY, bw, bh), 4, 4);
-            dc.DrawText(tagFt, new Point(bx + 5, headerY + (bh - tagFt.Height) * 0.5 - 0.5));
+            DrawStatusBadge(dc, x0 + w - padR, headerY, "伴奏中", BleedBadgeBg, BleedBadgeText, dpi);
+        }
+        else if (_viewMode == VoiceMirrorViewMode.Envelope && SelectedAnchor is { } sel)
+        {
+            var cmpFt = MakeText($"对比 {sel.Name}", 9.5, UiTypeface, Freeze(ParseColor(sel.ColorHex)), dpi);
+            if (_envTabRect.Right + 6 + cmpFt.Width <= x0 + w - padR)
+                dc.DrawText(cmpFt, new Point(x0 + w - padR - cmpFt.Width, headerY + 1));
         }
         else if (_live.IsVoiced)
         {
             var f0Ft = MakeText($"H1 {_live.FrequencyHz:0}Hz", 9.5, MonoTypeface, MutedBrush, dpi);
-            dc.DrawText(f0Ft, new Point(x0 + w - padR - f0Ft.Width, headerY + 1));
+            if (_envTabRect.Right + 6 + f0Ft.Width <= x0 + w - padR)
+                dc.DrawText(f0Ft, new Point(x0 + w - padR - f0Ft.Width, headerY + 1));
         }
 
         double plotX = x0 + padL;
-        double plotY = headerY + 18;
+        double plotY = headerY + 20;
         double axisH = 14;
         double plotW = Math.Max(40, w - padL - padR);
         double plotH = Math.Max(36, h - plotY - axisH - BottomPad);
-        var plotRect = new Rect(plotX, plotY, plotW, plotH);
+        _leftPlotRect = new Rect(plotX, plotY, plotW, plotH);
 
-        // Reserve 14 px top headroom inside the plot so 0 dB stems and peak-hold ticks never collide with the "2.5-4k 芯" label.
-        double topHeadroom = 14;
-        double dataTop = plotY + topHeadroom;
-        double dataH = Math.Max(20, plotH - topHeadroom);
+        if (_viewMode == VoiceMirrorViewMode.Spectrogram)
+            DrawSpectrogramPlot(dc, _leftPlotRect, dpi);
+        else
+            DrawEnvelopeDiffPlot(dc, _leftPlotRect, dpi);
+    }
 
-        double FreqToX(double hz) => plotX + Math.Clamp(hz / MaxFreqHz, 0.0, 1.0) * plotW;
-        double DbToY(double db) => dataTop + (1.0 - Math.Clamp((db - MinDb) / (0.0 - MinDb), 0.0, 1.0)) * dataH;
-
+    private void DrawSpectrogramPlot(DrawingContext dc, Rect plotRect, double dpi)
+    {
         dc.DrawRoundedRectangle(PlotBgBrush, PlotBorderPen, plotRect, 4, 4);
-
         dc.PushClip(new RectangleGeometry(plotRect, 4, 4));
 
-        // 1. Shaded 2.5 - 4.0 kHz Ring / Twang projection band.
-        double rx0 = FreqToX(RingLoHz);
-        double rx1 = FreqToX(RingHiHz);
-        dc.DrawRectangle(RingZoneFill, null, new Rect(rx0, plotY, rx1 - rx0, plotH));
-        dc.DrawLine(RingZoneEdgePen, new Point(rx0, plotY), new Point(rx0, plotY + plotH));
-        dc.DrawLine(RingZoneEdgePen, new Point(rx1, plotY), new Point(rx1, plotY + plotH));
+        // 1. Live narrowband spectrogram WriteableBitmap (0 .. 5.2 kHz, 6 s).
+        dc.DrawImage(_specBitmap, plotRect);
 
-        var ringZoneLabel = MakeText(plotW >= 185 ? "2.5–4k 芯" : "芯", 8.5, UiTypeface, Freeze(Color.FromArgb(0xA8, 0xF5, 0xB7, 0x3B)), dpi);
-        if (rx1 - rx0 >= ringZoneLabel.Width + 4)
-            dc.DrawText(ringZoneLabel, new Point(rx0 + (rx1 - rx0 - ringZoneLabel.Width) * 0.5, plotY + 2));
+        double FreqToY(double hz) => plotRect.Bottom - Math.Clamp(hz / VoiceQualityReading.SpectrogramMaxHz, 0.0, 1.0) * plotRect.Height;
 
-        // 2. Subtle horizontal dB guides (-12, -24, -36 dB) & vertical kHz guides.
-        foreach (double db in new[] { -12.0, -24.0, -36.0 })
-        {
-            double gy = DbToY(db);
-            dc.DrawLine(GridPen, new Point(plotX, gy), new Point(plotX + plotW, gy));
-        }
+        // 2. Subtle horizontal kHz guides + dashed gold 2.5 - 4.0 kHz Ring band boundaries.
         for (int khz = 1; khz <= 4; khz++)
         {
-            double gx = FreqToX(khz * 1000.0);
-            dc.DrawLine(GridPen, new Point(gx, plotY), new Point(gx, plotY + plotH));
+            double gy = FreqToY(khz * 1000.0);
+            dc.DrawLine(GridPen, new Point(plotRect.Left, gy), new Point(plotRect.Right, gy));
+        }
+        double yRingLo = FreqToY(RingLoHz);
+        double yRingHi = FreqToY(RingHiHz);
+        dc.DrawLine(RingGuidePen, new Point(plotRect.Left, yRingLo), new Point(plotRect.Right, yRingLo));
+        dc.DrawLine(RingGuidePen, new Point(plotRect.Left, yRingHi), new Point(plotRect.Right, yRingHi));
+
+        // Tiny subtle "2.5–4k" indicator pinned cleanly on the right edge inside the ring band.
+        var ringFt = MakeText("2.5–4k", 8.0, MonoTypeface, RingHintBrush, dpi);
+        if (yRingLo - yRingHi >= ringFt.Height + 2)
+        {
+            double rx = plotRect.Right - ringFt.Width - 4;
+            double ry = yRingHi + 2;
+            dc.DrawRoundedRectangle(LabelBackingBrush, null, new Rect(rx - 2, ry - 0.5, ringFt.Width + 4, ringFt.Height + 1), 2, 2);
+            dc.DrawText(ringFt, new Point(rx, ry));
         }
 
-        // 3. Harmonic comb + inter-harmonic breath/noise floor.
-        if (_live.IsVoiced && _live.HarmonicCount > 0)
+        // 3. Left-edge compact kHz ticks with dark backing pill for crisp readability over bright stripes.
+        double lastLabelY = double.PositiveInfinity;
+        for (int khz = 1; khz <= 4; khz++)
         {
-            int count = _live.HarmonicCount;
-            double plotBottom = plotY + plotH;
-
-            // 3a. Inter-harmonic breath / noise floor shaded area.
-            var areaGeo = new StreamGeometry();
-            var strokeGeo = new StreamGeometry();
-            using (var agc = areaGeo.Open())
-            using (var sgc = strokeGeo.Open())
-            {
-                bool started = false;
-                double lastX = plotX;
-                for (int i = 0; i < count; i++)
-                {
-                    double f = _live.HarmonicFreqsHz[i];
-                    if (f > MaxFreqHz) break;
-                    double sx = FreqToX(f);
-                    double ny = DbToY(_live.NoiseFloorDb[i]);
-                    if (!started)
-                    {
-                        agc.BeginFigure(new Point(plotX, plotBottom), isFilled: true, isClosed: true);
-                        agc.LineTo(new Point(plotX, ny), isStroked: false, isSmoothJoin: false);
-                        agc.LineTo(new Point(sx, ny), isStroked: false, isSmoothJoin: false);
-                        sgc.BeginFigure(new Point(plotX, ny), isFilled: false, isClosed: false);
-                        sgc.LineTo(new Point(sx, ny), isStroked: true, isSmoothJoin: true);
-                        started = true;
-                    }
-                    else
-                    {
-                        agc.LineTo(new Point(sx, ny), isStroked: false, isSmoothJoin: false);
-                        sgc.LineTo(new Point(sx, ny), isStroked: true, isSmoothJoin: true);
-                    }
-                    lastX = sx;
-                }
-                if (started)
-                {
-                    agc.LineTo(new Point(Math.Max(lastX, plotX + plotW), plotBottom), isStroked: false, isSmoothJoin: false);
-                }
-            }
-            areaGeo.Freeze();
-            strokeGeo.Freeze();
-            dc.DrawGeometry(NoiseAreaBrush, null, areaGeo);
-            dc.DrawGeometry(null, NoiseStrokePen, strokeGeo);
-
-            // 3b. Harmonic stems (derived width stays crisp even with 40+ dense bass harmonics) + spectral envelope silhouette.
-            double spacingPx = _live.FrequencyHz / MaxFreqHz * plotW;
-            double barW = Math.Clamp(spacingPx * 0.42, 1.4, 6.0);
-            double halfBar = barW * 0.5;
-            double barRadius = barW >= 3.0 ? 1.2 : 0.6;
-
-            var envGeo = new StreamGeometry();
-            using (var egc = envGeo.Open())
-            {
-                bool envStarted = false;
-                for (int i = 0; i < count; i++)
-                {
-                    double f = _live.HarmonicFreqsHz[i];
-                    if (f > MaxFreqHz) break;
-                    double sx = FreqToX(f);
-                    double sy = DbToY(_live.HarmonicsDb[i]);
-                    double barH = Math.Max(1.0, plotBottom - sy);
-
-                    bool inRing = f >= RingLoHz && f <= RingHiHz;
-                    SolidColorBrush stemBrush = inRing
-                        ? RingGoldBrush
-                        : f > RingHiHz ? HighHarmBrush : _vocalBrush;
-                    SolidColorBrush capBrush = inRing
-                        ? WhiteCoreBrush
-                        : f > RingHiHz ? TextBrush : _vocalCapBrush;
-
-                    dc.DrawRoundedRectangle(stemBrush, null, new Rect(sx - halfBar, sy, barW, barH), barRadius, barRadius);
-                    dc.DrawRectangle(capBrush, null, new Rect(sx - halfBar, sy, barW, Math.Min(2.0, barH)));
-
-                    if (!envStarted)
-                    {
-                        egc.BeginFigure(new Point(sx, sy), isFilled: false, isClosed: false);
-                        envStarted = true;
-                    }
-                    else
-                    {
-                        egc.LineTo(new Point(sx, sy), isStroked: true, isSmoothJoin: true);
-                    }
-
-                    // Peak-hold ghost cap (shows recent harmonic max as you adjust your vocal tract).
-                    if (i < _peakHoldDb.Length && _peakHoldDb[i] > _live.HarmonicsDb[i] + 1.0f)
-                    {
-                        double py = DbToY(_peakHoldDb[i]);
-                        dc.DrawRectangle(PeakHoldBrush, null, new Rect(sx - halfBar, py, barW, 1.5));
-                    }
-                }
-            }
-            envGeo.Freeze();
-            dc.DrawGeometry(null, EnvelopePen, envGeo);
-        }
-        else
-        {
-            var hintFt = MakeText("发声查看谐波与闭合", 10.5, UiTypeface, MutedBrush, dpi);
-            dc.DrawText(hintFt, new Point(plotX + (plotW - hintFt.Width) * 0.5, plotY + (plotH - hintFt.Height) * 0.5));
+            double gy = FreqToY(khz * 1000.0);
+            var ft = MakeText($"{khz}k", 8.0, MonoTypeface, SubtleBrush, dpi);
+            double ly = gy - ft.Height * 0.5;
+            if (ly < plotRect.Top + 1 || ly + ft.Height > plotRect.Bottom - 1) continue;
+            if (lastLabelY - ly < 14) continue;
+            dc.DrawRoundedRectangle(LabelBackingBrush, null, new Rect(plotRect.Left + 2, ly - 0.5, ft.Width + 4, ft.Height + 1), 2, 2);
+            dc.DrawText(ft, new Point(plotRect.Left + 4, ly));
+            lastLabelY = ly;
         }
 
         dc.Pop();
 
-        // 4. Crisp bottom kHz axis labels (guard spacing so labels never overlap).
-        double axisY = plotY + plotH + 2;
+        // 4. Bottom 6-second time axis (aligned with the 6 s PitchMonitor right beside it).
+        double axisY = plotRect.Bottom + 2;
+        (double frac, string label)[] ticks = [(0.0, "-6s"), (1.0 / 3.0, "-4s"), (2.0 / 3.0, "-2s"), (1.0, "现在")];
+        double lastRight = double.NegativeInfinity;
+        foreach (var (frac, label) in ticks)
+        {
+            var ft = MakeText(label, 8.5, frac < 1.0 ? MonoTypeface : UiTypeface, MutedBrush, dpi);
+            double lx = frac == 0.0 ? plotRect.Left
+                : frac == 1.0 ? plotRect.Right - ft.Width
+                : plotRect.Left + plotRect.Width * frac - ft.Width * 0.5;
+            if (lx < lastRight + 8) continue;
+            dc.DrawText(ft, new Point(lx, axisY));
+            lastRight = lx + ft.Width;
+        }
+    }
+
+    private void DrawEnvelopeDiffPlot(DrawingContext dc, Rect plotRect, double dpi)
+    {
+        dc.DrawRoundedRectangle(PlotBgBrush, PlotBorderPen, plotRect, 4, 4);
+        dc.PushClip(new RectangleGeometry(plotRect, 4, 4));
+
+        double topHeadroom = 13;
+        double dataTop = plotRect.Top + topHeadroom;
+        double dataH = Math.Max(20, plotRect.Height - topHeadroom - 4);
+
+        double FreqToX(double hz) => plotRect.Left + Math.Clamp(hz / MaxFreqHz, 0.0, 1.0) * plotRect.Width;
+        double DbToY(double relDb) => dataTop + (1.0 - Math.Clamp((relDb + 24.0) / 48.0, 0.0, 1.0)) * dataH;
+
+        // 1. 2.5 - 4.0 kHz shaded zone + 0 dB center line + kHz guides.
+        double rx0 = FreqToX(RingLoHz), rx1 = FreqToX(RingHiHz);
+        dc.DrawRectangle(RingZoneFill, null, new Rect(rx0, plotRect.Top, rx1 - rx0, plotRect.Height));
+        dc.DrawLine(RingGuidePen, new Point(rx0, plotRect.Top), new Point(rx0, plotRect.Bottom));
+        dc.DrawLine(RingGuidePen, new Point(rx1, plotRect.Top), new Point(rx1, plotRect.Bottom));
+
+        var rzLabel = MakeText(plotRect.Width >= 180 ? "2.5–4k 芯" : "芯", 8.0, UiTypeface, RingHintBrush, dpi);
+        if (rx1 - rx0 >= rzLabel.Width + 4)
+            dc.DrawText(rzLabel, new Point(rx0 + (rx1 - rx0 - rzLabel.Width) * 0.5, plotRect.Top + 1.5));
+
+        for (int khz = 1; khz <= 4; khz++)
+            dc.DrawLine(GridPen, new Point(FreqToX(khz * 1000.0), plotRect.Top), new Point(FreqToX(khz * 1000.0), plotRect.Bottom));
+        dc.DrawLine(ZeroDbPen, new Point(plotRect.Left, DbToY(0)), new Point(plotRect.Right, DbToY(0)));
+
+        var centers = VoiceQualityReading.MelCenterFreqsHz;
+        var sel = SelectedAnchor;
+        bool hasLive = _live.IsVoiced && _live.MelProfile.Length == centers.Length;
+        bool hasRef = sel != null && sel.MelProfile.Length == centers.Length;
+
+        // 2. Shaded Δ dB difference bands when both live voice and a reference anchor are present.
+        if (hasLive && hasRef)
+        {
+            for (int i = 0; i + 1 < centers.Length; i++)
+            {
+                if (centers[i] > MaxFreqHz) break;
+                double x0 = FreqToX(centers[i]), x1 = FreqToX(Math.Min(centers[i + 1], MaxFreqHz));
+                double yl0 = DbToY(_live.MelProfile[i]), yl1 = DbToY(_live.MelProfile[i + 1]);
+                double yr0 = DbToY(sel!.MelProfile[i]), yr1 = DbToY(sel.MelProfile[i + 1]);
+                bool higher = (_live.MelProfile[i] + _live.MelProfile[i + 1]) >= (sel.MelProfile[i] + sel.MelProfile[i + 1]);
+
+                var quad = new StreamGeometry();
+                using (var g = quad.Open())
+                {
+                    g.BeginFigure(new Point(x0, yl0), isFilled: true, isClosed: true);
+                    g.LineTo(new Point(x1, yl1), false, false);
+                    g.LineTo(new Point(x1, yr1), false, false);
+                    g.LineTo(new Point(x0, yr0), false, false);
+                }
+                quad.Freeze();
+                dc.DrawGeometry(higher ? DiffPosBrush : DiffNegBrush, null, quad);
+            }
+        }
+
+        // 3. Dashed reference anchor envelope contour.
+        if (hasRef)
+        {
+            var refColor = ParseColor(sel!.ColorHex);
+            var refPen = Freeze(new Pen(Freeze(Color.FromArgb(0xD8, refColor.R, refColor.G, refColor.B)), 1.6)
+            {
+                DashStyle = new DashStyle([4, 3], 0),
+                LineJoin = PenLineJoin.Round,
+            });
+            DrawMelCurve(dc, centers, sel.MelProfile, FreqToX, DbToY, refPen);
+        }
+
+        // 4. Crisp solid live voice envelope curve.
+        if (hasLive)
+        {
+            DrawMelCurve(dc, centers, _live.MelProfile, FreqToX, DbToY, _vocalEnvPen);
+        }
+        else if (!hasRef)
+        {
+            var hint = MakeText("发声查看 0–5k 频谱包络", 10.0, UiTypeface, MutedBrush, dpi);
+            dc.DrawText(hint, new Point(plotRect.Left + (plotRect.Width - hint.Width) * 0.5, plotRect.Top + (plotRect.Height - hint.Height) * 0.5));
+        }
+
+        dc.Pop();
+
+        // 5. Bottom kHz axis labels.
+        double axisY = plotRect.Bottom + 2;
         double lastRight = double.NegativeInfinity;
         for (int khz = 1; khz <= 5; khz++)
         {
@@ -351,180 +668,313 @@ public sealed class VoiceQualityControl : FrameworkElement
         }
     }
 
-    private void DrawGaugesPane(DrawingContext dc, double x0, double w, double h, double dpi)
+    private static void DrawMelCurve(
+        DrawingContext dc, float[] centers, float[] melDb,
+        Func<double, double> freqToX, Func<double, double> dbToY, Pen pen)
     {
-        double padL = 10, padR = 10;
-        double innerW = Math.Max(80, w - padL - padR);
-        double gx = x0 + padL;
-        double yTop = TopPad;
-
-        // 1. Header: neutral physical voice character badge + compact HNR readout.
-        bool voiced = _live.IsVoiced;
-        string stateText = voiced ? VoiceQualityReading.LabelFor(_live.Character) : "--";
-        Brush stateBrush = voiced ? BrushForCharacter(_live.Character) : MutedBrush;
-        var stateFt = MakeText(stateText, 11.5, UiSemiBold, stateBrush, dpi);
-        dc.DrawText(stateFt, new Point(gx, yTop - 1));
-
-        if (voiced)
+        var geo = new StreamGeometry();
+        using (var g = geo.Open())
         {
-            string hnrText = $"HNR {_live.HnrDb:0}dB";
-            var hnrFt = MakeText(hnrText, 9.5, MonoTypeface, SubtleBrush, dpi);
-            if (gx + stateFt.Width + 6 + hnrFt.Width <= gx + innerW)
-                dc.DrawText(hnrFt, new Point(gx + innerW - hnrFt.Width, yTop + 1));
+            bool started = false;
+            for (int i = 0; i < centers.Length; i++)
+            {
+                if (centers[i] > MaxFreqHz + 400) break;
+                var pt = new Point(freqToX(Math.Min(centers[i], MaxFreqHz)), dbToY(melDb[i]));
+                if (!started) { g.BeginFigure(pt, isFilled: false, isClosed: false); started = true; }
+                else g.LineTo(pt, isStroked: true, isSmoothJoin: true);
+            }
         }
-
-        // 2. Reserve bottom strip for 4-band sound composition (compact when height is minimal).
-        bool showBandLegend = h >= 132;
-        double bandBlockH = showBandLegend ? 21 : 10;
-        double gaugesTop = yTop + 19;
-        double gaugesBot = h - BottomPad - bandBlockH - 5;
-        double availH = Math.Max(48, gaugesBot - gaugesTop);
-        double rowH = availH / 3.0;
-
-        DrawLeverRow(dc, gx, gaugesTop, innerW, rowH, dpi,
-            name: "闭合", poles: "气声 · 干净",
-            value: _live.Purity, voiced: voiced,
-            color: LerpColor(BreathySlateColor, CleanGreenColor, _live.Purity),
-            sweetStart: null, sweetEnd: null);
-
-        DrawLeverRow(dc, gx, gaugesTop + rowH, innerW, rowH, dpi,
-            name: "胸声", poles: "头声 · 胸声",
-            value: _live.Weight, voiced: voiced,
-            color: _live.Weight > 0.74 ? WarmTightColor : (_live.Weight < 0.36 ? ThemeManager.CurrentVocal : CleanGreenColor),
-            sweetStart: 0.38, sweetEnd: 0.72);
-
-        DrawLeverRow(dc, gx, gaugesTop + rowH * 2, innerW, rowH, dpi,
-            name: "穿透", poles: "暗散 · 集中",
-            value: _live.Ring, voiced: voiced,
-            color: LerpColor(BreathySlateColor, RingGoldColor, _live.Ring),
-            sweetStart: null, sweetEnd: null);
-
-        // 3. Bottom 4-band sound composition bar (基 / 中 / 芯 / 气).
-        double barY = h - BottomPad - bandBlockH + 2;
-        DrawCompositionStrip(dc, gx, barY, innerW, showBandLegend, dpi);
+        geo.Freeze();
+        dc.DrawGeometry(null, pen, geo);
     }
 
-    private void DrawLeverRow(
-        DrawingContext dc, double x, double y, double w, double rowH, double dpi,
-        string name, string poles, double value, bool voiced, Color color,
-        double? sweetStart, double? sweetEnd)
+    private void DrawReferencePane(DrawingContext dc, double x0, double w, double h, double dpi)
     {
-        var nameFt = MakeText(name, 9.5, UiSemiBold, voiced ? TextBrush : SubtleBrush, dpi);
-        var polesFt = MakeText(poles, 8.5, UiTypeface, MutedBrush, dpi);
-        double labelY = y + Math.Max(0, (rowH - 20) * 0.35);
-        dc.DrawText(nameFt, new Point(x, labelY));
-        if (nameFt.Width + 6 + polesFt.Width <= w)
-            dc.DrawText(polesFt, new Point(x + w - polesFt.Width, labelY + 1));
+        double padL = 10, padR = 10;
+        double headerY = TopPad;
 
-        double trackH = 4;
-        double trackY = Math.Min(y + rowH - 5, labelY + nameFt.Height + 3);
-        dc.DrawRoundedRectangle(TrackBgBrush, null, new Rect(x, trackY, w, trackH), 2, 2);
-
-        // Optional subtle balanced zone highlight (for 厚薄: balanced mix sits in the middle).
-        if (sweetStart is { } s0 && sweetEnd is { } s1)
+        // 1. Header: title (or live capture progress) + "+ 采样" / "取消" pill button.
+        if (_sampler.IsActive)
         {
-            double sx0 = x + w * s0;
-            double sw = w * (s1 - s0);
-            dc.DrawRoundedRectangle(SweetZoneBrush, null, new Rect(sx0, trackY, sw, trackH), 1.5, 1.5);
-        }
-
-        if (!voiced) return;
-
-        double clamped = Math.Clamp(value, 0.0, 1.0);
-        var fillBrush = Freeze(color);
-        if (sweetStart == null)
-        {
-            double fw = Math.Max(4, w * clamped);
-            dc.DrawRoundedRectangle(fillBrush, null, new Rect(x, trackY, fw, trackH), 2, 2);
+            int pct = (int)Math.Round(_sampler.Progress * 100);
+            string msg = pct == 0 ? "请发声…" : $"采样中 {pct}%";
+            var stFt = MakeText(msg, 10.0, UiSemiBold, SamplingAmberBrush, dpi);
+            dc.DrawText(stFt, new Point(x0 + padL, headerY + 1));
+            _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, "取消", active: true, hovered: _hoveredControl == "sample", dpi);
         }
         else
         {
-            // Bipolar lever: subtle soft glow bar from center to marker.
-            double cx = x + w * 0.5;
-            double mx = x + w * clamped;
-            double left = Math.Min(cx, mx), len = Math.Abs(mx - cx);
-            if (len >= 1)
-                dc.DrawRoundedRectangle(Freeze(Color.FromArgb(0xB0, color.R, color.G, color.B)), null, new Rect(left, trackY, len, trackH), 2, 2);
+            var titleFt = MakeText("参照系", 10.5, UiSemiBold, SubtleBrush, dpi);
+            dc.DrawText(titleFt, new Point(x0 + padL, headerY + 1));
+            _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, "+ 采样", active: false, hovered: _hoveredControl == "sample", dpi);
         }
 
-        // Crisp glowing pill thumb at exact normalized value.
-        double knobX = x + Math.Clamp(w * clamped, 4, w - 4);
-        double knobCy = trackY + trackH * 0.5;
-        dc.DrawEllipse(Freeze(Color.FromArgb(0x45, color.R, color.G, color.B)), null, new Point(knobX, knobCy), 5.5, 5.5);
-        dc.DrawEllipse(fillBrush, null, new Point(knobX, knobCy), 3.6, 3.6);
-        dc.DrawEllipse(WhiteCoreBrush, null, new Point(knobX, knobCy), 1.5, 1.5);
-    }
+        // 2. Main 2D Personal Reference Map box.
+        double mapX = x0 + padL;
+        double mapY = headerY + 20;
+        double footerH = 16;
+        double mapW = Math.Max(60, w - padL - padR);
+        double mapH = Math.Max(36, h - mapY - footerH - BottomPad - 2);
+        _mapPlotRect = new Rect(mapX, mapY, mapW, mapH);
+        _anchorHits.Clear();
 
-    private void DrawCompositionStrip(DrawingContext dc, double x, double y, double w, bool showLegend, double dpi)
-    {
-        double stripH = 5;
-        var clipRect = new Rect(x, y, w, stripH);
-        dc.DrawRoundedRectangle(TrackBgBrush, null, clipRect, 2.5, 2.5);
+        dc.DrawRoundedRectangle(PlotBgBrush, PlotBorderPen, _mapPlotRect, 4, 4);
+        dc.PushClip(new RectangleGeometry(_mapPlotRect, 4, 4));
 
+        // Subtle center crosshairs.
+        double cx = _mapPlotRect.Left + _mapPlotRect.Width * 0.5;
+        double cy = _mapPlotRect.Top + _mapPlotRect.Height * 0.5;
+        dc.DrawLine(CrosshairPen, new Point(_mapPlotRect.Left + 6, cy), new Point(_mapPlotRect.Right - 6, cy));
+        dc.DrawLine(CrosshairPen, new Point(cx, _mapPlotRect.Top + 6), new Point(cx, _mapPlotRect.Bottom - 6));
+
+        if (_projection.Count == 0)
+        {
+            var l1 = MakeText("点「+ 采样」录 2 种发力", 9.5, UiTypeface, SubtleBrush, dpi);
+            var l2 = MakeText("建立你的专属音色参照系", 9.0, UiTypeface, MutedBrush, dpi);
+            double totalH = l1.Height + 3 + l2.Height;
+            double ty = cy - totalH * 0.5;
+            dc.DrawText(l1, new Point(cx - l1.Width * 0.5, ty));
+            dc.DrawText(l2, new Point(cx - l2.Width * 0.5, ty + l1.Height + 3));
+        }
+        else
+        {
+            double padX = Math.Min(22, _mapPlotRect.Width * 0.14);
+            double padY = Math.Min(18, _mapPlotRect.Height * 0.18);
+            double halfW = Math.Max(14, _mapPlotRect.Width * 0.5 - padX);
+            double halfH = Math.Max(12, _mapPlotRect.Height * 0.5 - padY);
+
+            Point ToPx(double nx, double ny) => new(
+                Math.Clamp(cx + nx * halfW, _mapPlotRect.Left + 7, _mapPlotRect.Right - 7),
+                Math.Clamp(cy + ny * halfH, _mapPlotRect.Top + 7, _mapPlotRect.Bottom - 7));
+
+            // Single-anchor concentric dB distance rings (3 dB & 6 dB).
+            if (_projection.Count == 1)
+            {
+                double r3 = halfW * 0.30, r6 = halfW * 0.60;
+                double ry3 = halfH * 0.42, ry6 = halfH * 0.80;
+                dc.DrawEllipse(null, GridPen, new Point(cx, cy), r3, ry3);
+                dc.DrawEllipse(null, GridPen, new Point(cx, cy), r6, ry6);
+            }
+            else if (_projection.Count == 2)
+            {
+                var p0 = ToPx(_projection.Anchors[0].X, _projection.Anchors[0].Y);
+                var p1 = ToPx(_projection.Anchors[1].X, _projection.Anchors[1].Y);
+                dc.DrawLine(CrosshairPen, p0, p1);
+            }
+
+            // Live fading trajectory trail + tether to nearest anchor.
+            if (_trail.Count >= 2)
+            {
+                for (int i = 1; i < _trail.Count; i++)
+                {
+                    byte a = (byte)Math.Clamp((int)(18 + 140.0 * i / _trail.Count), 16, 165);
+                    var segPen = Freeze(new Pen(Freeze(Color.FromArgb(a, ThemeManager.CurrentAccent.R, ThemeManager.CurrentAccent.G, ThemeManager.CurrentAccent.B)), 1.6)
+                    {
+                        StartLineCap = PenLineCap.Round,
+                        EndLineCap = PenLineCap.Round,
+                    });
+                    dc.DrawLine(segPen, ToPx(_trail[i - 1].X, _trail[i - 1].Y), ToPx(_trail[i].X, _trail[i].Y));
+                }
+            }
+
+            if (_projectedLive.IsValid && _projectedLive.NearestIndex >= 0 && _projectedLive.NearestIndex < _projection.Count)
+            {
+                var livePt = ToPx(_projectedLive.X, _projectedLive.Y);
+                var nearAnchor = _projection.Anchors[_projectedLive.NearestIndex];
+                var nearPt = ToPx(nearAnchor.X, nearAnchor.Y);
+                dc.DrawLine(TetherPen, nearPt, livePt);
+            }
+
+            // Draw anchor dots first, then place non-overlapping labels avoiding both anchor dots & live dot.
+            var avoidRects = new List<Rect>();
+            var anchorPts = new Point[_projection.Count];
+            for (int i = 0; i < _projection.Count; i++)
+            {
+                var pa = _projection.Anchors[i];
+                var pt = ToPx(pa.X, pa.Y);
+                anchorPts[i] = pt;
+                _anchorHits.Add((pa.Anchor.Id, pt));
+                avoidRects.Add(new Rect(pt.X - 7, pt.Y - 7, 14, 14));
+
+                var col = ParseColor(pa.Anchor.ColorHex);
+                bool selected = pa.Anchor.Id == _selectedAnchorId;
+                dc.DrawEllipse(Freeze(Color.FromArgb(0x38, col.R, col.G, col.B)), null, pt, selected ? 8.5 : 7.0, selected ? 8.5 : 7.0);
+                dc.DrawEllipse(Freeze(col), selected ? SelectionRingPen : null, pt, 4.8, 4.8);
+            }
+
+            if (_projectedLive.IsValid)
+            {
+                var lpCheck = ToPx(_projectedLive.X, _projectedLive.Y);
+                avoidRects.Add(new Rect(lpCheck.X - 7, lpCheck.Y - 7, 14, 14));
+            }
+
+            // Reserve top-left readout pill area first if voiced so labels naturally route around it.
+            Rect? distPillRect = null;
+            FormattedText? distPillFt = null;
+            if (_projectedLive.IsValid && _projectedLive.NearestIndex >= 0 && _projectedLive.NearestIndex < _projection.Count)
+            {
+                var na = _projection.Anchors[_projectedLive.NearestIndex].Anchor;
+                distPillFt = MakeText($"≈ {na.Name} {_projectedLive.NearestDistanceDb:0.0}dB", 8.5, MonoTypeface, TextBrush, dpi);
+                distPillRect = new Rect(_mapPlotRect.Left + 3, _mapPlotRect.Top + 2.5, distPillFt.Width + 5, distPillFt.Height + 1.5);
+                avoidRects.Add(distPillRect.Value);
+            }
+
+            for (int i = 0; i < _projection.Count; i++)
+            {
+                var pa = _projection.Anchors[i];
+                var pt = anchorPts[i];
+                bool selected = pa.Anchor.Id == _selectedAnchorId;
+                var nameFt = MakeText(pa.Anchor.Name, 9.0, selected ? UiSemiBold : UiTypeface, selected ? TextBrush : SubtleBrush, dpi);
+                double lw = nameFt.Width + 4, lh = nameFt.Height + 2;
+
+                // Try 4 candidate placements (above, below, right, left) and pick the lowest-overlap position inside mapPlotRect.
+                (double x, double y)[] cands =
+                [
+                    (pt.X - lw * 0.5, pt.Y - 8 - lh),
+                    (pt.X - lw * 0.5, pt.Y + 8),
+                    (pt.X + 8, pt.Y - lh * 0.5),
+                    (pt.X - 8 - lw, pt.Y - lh * 0.5),
+                ];
+
+                Rect bestRect = default;
+                double bestScore = double.MaxValue;
+                foreach (var (cx0, cy0) in cands)
+                {
+                    double rx = Math.Clamp(cx0, _mapPlotRect.Left + 2, _mapPlotRect.Right - lw - 2);
+                    double ry = Math.Clamp(cy0, _mapPlotRect.Top + 2, _mapPlotRect.Bottom - lh - 2);
+                    var r = new Rect(rx, ry, lw, lh);
+                    double penalty = Math.Abs(rx - cx0) * 2 + Math.Abs(ry - cy0) * 2;
+                    foreach (var a in avoidRects)
+                    {
+                        var inter = Rect.Intersect(r, a);
+                        if (!inter.IsEmpty) penalty += inter.Width * inter.Height * 5.0 + 40.0;
+                    }
+                    if (penalty < bestScore) { bestScore = penalty; bestRect = r; }
+                }
+
+                avoidRects.Add(bestRect);
+                dc.DrawRoundedRectangle(LabelBackingBrush, null, bestRect, 2, 2);
+                dc.DrawText(nameFt, new Point(bestRect.Left + 2, bestRect.Top + 1));
+            }
+
+            // Glowing live voice dot & top-left distance pill on top.
+            if (_projectedLive.IsValid)
+            {
+                var lp = ToPx(_projectedLive.X, _projectedLive.Y);
+                var acc = ThemeManager.CurrentAccent;
+                dc.DrawEllipse(Freeze(Color.FromArgb(0x4C, acc.R, acc.G, acc.B)), null, lp, 7.5, 7.5);
+                dc.DrawEllipse(_accentBrush, null, lp, 4.2, 4.2);
+                dc.DrawEllipse(WhiteCoreBrush, null, lp, 1.8, 1.8);
+
+                if (distPillRect is { } dr && distPillFt != null)
+                {
+                    dc.DrawRoundedRectangle(LabelBackingBrush, null, dr, 3, 3);
+                    dc.DrawText(distPillFt, new Point(dr.Left + 2, dr.Top + 0.5));
+                }
+            }
+        }
+
+        // Sampling progress bar along the bottom edge of the map box.
+        if (_sampler.IsActive)
+        {
+            double pw = Math.Max(4, _mapPlotRect.Width * _sampler.Progress);
+            dc.DrawRectangle(SamplingAmberBrush, null, new Rect(_mapPlotRect.Left, _mapPlotRect.Bottom - 3, pw, 3));
+        }
+
+        dc.Pop();
+
+        // 3. Bottom pure objective telemetry strip (ZERO classification labels!).
+        double footY = _mapPlotRect.Bottom + 4;
+        string telemetry;
         if (_live.IsVoiced)
         {
-            dc.PushClip(new RectangleGeometry(clipRect, 2.5, 2.5));
-            double cur = x;
-            DrawSeg(dc, ref cur, y, w * _live.BandLow, stripH, _vocalBrush);
-            DrawSeg(dc, ref cur, y, w * _live.BandMid, stripH, MidBandBrush);
-            DrawSeg(dc, ref cur, y, w * _live.BandRing, stripH, RingGoldBrush);
-            DrawSeg(dc, ref cur, y, Math.Max(0, x + w - cur), stripH, BreathySlateBrush);
-            dc.Pop();
+            double centK = _live.CentroidHz / 1000.0;
+            telemetry = mapW >= 186
+                ? $"HNR {_live.HnrDb:0}dB · 重心 {centK:0.0}k · 芯 {_live.RingRatioDb:0}dB"
+                : $"HNR {_live.HnrDb:0} · {centK:0.0}k · 芯{_live.RingRatioDb:0}";
         }
-
-        if (!showLegend) return;
-
-        // Compact 4-item micro-legend evenly spaced under the bar: 基 (H1) / 体 (H2..2.4k) / 芯 (2.4..4.5k) / 气 (Air).
-        double ly = y + stripH + 3;
-        (string label, SolidColorBrush brush)[] items =
-        [
-            ("基", _vocalBrush),
-            ("体", MidBandBrush),
-            ("芯", RingGoldBrush),
-            ("气", BreathySlateBrush),
-        ];
-        double slotW = w / items.Length;
-        for (int i = 0; i < items.Length; i++)
+        else
         {
-            var ft = MakeText(items[i].label, 8.5, UiTypeface, SubtleBrush, dpi);
-            double itemW = 6 + 3 + ft.Width;
-            double ix = x + i * slotW + Math.Max(0, (slotW - itemW) * 0.5);
-            dc.DrawEllipse(items[i].brush, null, new Point(ix + 2.5, ly + ft.Height * 0.5 + 0.5), 2.5, 2.5);
-            dc.DrawText(ft, new Point(ix + 7.5, ly));
+            telemetry = mapW >= 186
+                ? "HNR -- · 重心 -- · 芯 --"
+                : "HNR -- · -- · 芯 --";
         }
+        var footFt = MakeText(telemetry, 8.8, MonoTypeface, _live.IsVoiced ? SubtleBrush : MutedBrush, dpi);
+        dc.DrawText(footFt, new Point(mapX + Math.Max(0, (mapW - footFt.Width) * 0.5), footY));
     }
 
-    private static void DrawSeg(DrawingContext dc, ref double curX, double y, double segW, double h, Brush brush)
+    private VoiceReferenceAnchor? SelectedAnchor =>
+        _anchors.FirstOrDefault(a => a.Id == _selectedAnchorId) ?? _anchors.FirstOrDefault();
+
+    private Rect DrawHeaderPill(DrawingContext dc, double x, double y, string text, bool active, bool hovered, double dpi)
     {
-        if (segW < 0.5) return;
-        dc.DrawRectangle(brush, null, new Rect(curX, y, segW, h));
-        curX += segW;
+        var ft = MakeText(text, 9.5, active ? UiSemiBold : UiTypeface, active ? _accentSoftText : (hovered ? TextBrush : SubtleBrush), dpi);
+        double pw = ft.Width + 12, ph = 16;
+        var rect = new Rect(x, y, pw, ph);
+        dc.DrawRoundedRectangle(active ? _accentSoftBg : (hovered ? PillHoverBrush : PillBgBrush), active ? _accentSoftBorder : PillBorderPen, rect, 4, 4);
+        dc.DrawText(ft, new Point(x + 6, y + (ph - ft.Height) * 0.5 - 0.5));
+        return rect;
     }
 
-    private Brush BrushForCharacter(VoiceCharacter c) => c switch
+    private Rect DrawHeaderPillRight(DrawingContext dc, double rightX, double y, string text, bool active, bool hovered, double dpi)
     {
-        VoiceCharacter.Breathy => BreathySlateBrush,
-        VoiceCharacter.LightHead => _vocalCapBrush,
-        VoiceCharacter.BrightLightMix => RingGoldBrush,
-        VoiceCharacter.BalancedRing => CleanGreenBrush,
-        VoiceCharacter.WarmModal => _vocalBrush,
-        VoiceCharacter.HeavyPressed or VoiceCharacter.BrightPressed => WarmTightBrush,
-        _ => MutedBrush,
-    };
+        var ft = MakeText(text, 9.5, active ? UiSemiBold : UiTypeface, active ? _accentSoftText : (hovered ? TextBrush : SubtleBrush), dpi);
+        double pw = ft.Width + 12, ph = 16;
+        double x = rightX - pw;
+        var rect = new Rect(x, y, pw, ph);
+        dc.DrawRoundedRectangle(active ? _accentSoftBg : (hovered ? PillHoverBrush : PillBgBrush), active ? _accentSoftBorder : PillBorderPen, rect, 4, 4);
+        dc.DrawText(ft, new Point(x + 6, y + (ph - ft.Height) * 0.5 - 0.5));
+        return rect;
+    }
+
+    private static void DrawStatusBadge(DrawingContext dc, double rightX, double y, string text, Brush bg, Brush fg, double dpi)
+    {
+        var ft = MakeText(text, 9.0, UiSemiBold, fg, dpi);
+        double bw = ft.Width + 10, bh = 16;
+        double bx = rightX - bw;
+        dc.DrawRoundedRectangle(bg, null, new Rect(bx, y, bw, bh), 4, 4);
+        dc.DrawText(ft, new Point(bx + 5, y + (bh - ft.Height) * 0.5 - 0.5));
+    }
+
+    private static uint[] BuildSpectrogramLut()
+    {
+        // Perceptually smooth dark-slate -> indigo -> studio-rose -> amber-gold -> warm-white thermal LUT (BGRA32).
+        (double t, byte r, byte g, byte b)[] stops =
+        [
+            (0.00, 0x12, 0x15, 0x1B),
+            (0.20, 0x1B, 0x26, 0x42),
+            (0.42, 0x3C, 0x52, 0x94),
+            (0.64, 0xC8, 0x4B, 0x7E),
+            (0.84, 0xF5, 0xA9, 0x3D),
+            (1.00, 0xFF, 0xF5, 0xD6),
+        ];
+        var lut = new uint[256];
+        for (int i = 0; i < 256; i++)
+        {
+            double t = i / 255.0;
+            int seg = 0;
+            while (seg + 2 < stops.Length && t > stops[seg + 1].t) seg++;
+            var s0 = stops[seg];
+            var s1 = stops[seg + 1];
+            double f = Math.Clamp((t - s0.t) / Math.Max(1e-6, s1.t - s0.t), 0.0, 1.0);
+            byte r = (byte)Math.Round(s0.r + (s1.r - s0.r) * f);
+            byte g = (byte)Math.Round(s0.g + (s1.g - s0.g) * f);
+            byte b = (byte)Math.Round(s0.b + (s1.b - s0.b) * f);
+            lut[i] = (0xFFu << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
+        }
+        return lut;
+    }
+
+    private static Color ParseColor(string? hex) =>
+        ThemeManager.TryParseHex(hex, out var c) ? c : ThemeManager.CurrentVocal;
 
     private static FormattedText MakeText(string text, double size, Typeface face, Brush brush, double dpi) =>
         new(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, size, brush, dpi);
 
-    private static Color LerpColor(Color a, Color b, double t)
-    {
-        t = Math.Clamp(t, 0.0, 1.0);
-        return Color.FromRgb(
-            (byte)Math.Round(a.R + (b.R - a.R) * t),
-            (byte)Math.Round(a.G + (b.G - a.G) * t),
-            (byte)Math.Round(a.B + (b.B - a.B) * t));
-    }
-
-    private static Color Lighten(Color c, double t) => LerpColor(c, Colors.White, t);
+    private static Color Lighten(Color c, double t) => Color.FromRgb(
+        (byte)Math.Round(c.R + (255 - c.R) * t),
+        (byte)Math.Round(c.G + (255 - c.G) * t),
+        (byte)Math.Round(c.B + (255 - c.B) * t));
 
     private static SolidColorBrush Freeze(Color c)
     {
