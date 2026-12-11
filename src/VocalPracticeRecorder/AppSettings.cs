@@ -22,6 +22,7 @@ public sealed class AppSettings
     public bool PitchQualityOpen { get; set; }
     public double PitchPanelHeight { get; set; } = 156;
     public bool EditorPitchOverlay { get; set; }
+    public bool EditorQualityOpen { get; set; }
     public bool ExportBurnPitch { get; set; }
     public bool TopmostInCapture { get; set; } = true;
     /// <summary>Theme accent color (#RRGGBB); defaults to the app icon's rose-peach tone.</summary>
@@ -90,25 +91,69 @@ public sealed class AppSettings
 
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
-    public static AppSettings Load()
+    public static AppSettings Load() => LoadFrom(SettingsPath);
+
+    public static AppSettings LoadFrom(string path)
     {
+        if (TryLoadFile(path, out var loaded)) return loaded;
+        string bak = path + ".bak";
+        if (TryLoadFile(bak, out var recovered))
+        {
+            Log.Info($"settings: recovered from backup {bak}");
+            try { File.Copy(bak, path, overwrite: true); } catch { }
+            return recovered;
+        }
+        return new AppSettings();
+    }
+
+    private static bool TryLoadFile(string path, out AppSettings settings)
+    {
+        settings = default!;
+        if (!File.Exists(path)) return false;
         try
         {
-            if (File.Exists(SettingsPath))
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath), Options) ?? new();
+            string raw = File.ReadAllText(path);
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            var parsed = JsonSerializer.Deserialize<AppSettings>(raw, Options);
+            if (parsed == null) return false;
+            settings = parsed;
+            return true;
         }
-        catch { }
-        return new AppSettings();
+        catch (Exception ex)
+        {
+            Log.Error($"load settings ({Path.GetFileName(path)})", ex);
+            return false;
+        }
     }
 
     public void Save()
     {
         if (!Persist) return;
+        SaveTo(SettingsPath);
+    }
+
+    /// <summary>
+    /// Atomic crash-safe &amp; disk-full-safe save: writes to a temp file first, keeps a verified .bak backup,
+    /// and atomically replaces the target so a full disk or mid-write crash can never truncate settings.json.
+    /// </summary>
+    public void SaveTo(string path)
+    {
+        string tmp = $"{path}.{Environment.ProcessId}.tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, Options));
+            string json = JsonSerializer.Serialize(this, Options);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(tmp, json);
+            if (File.Exists(path) && new FileInfo(path).Length > 2)
+            {
+                try { File.Copy(path, path + ".bak", overwrite: true); } catch { }
+            }
+            File.Move(tmp, path, overwrite: true);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Log.Error("save settings", ex);
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 }

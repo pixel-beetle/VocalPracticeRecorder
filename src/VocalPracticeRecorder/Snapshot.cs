@@ -187,8 +187,34 @@ internal static class Snapshot
         Log.Info($"snapshot {label}: holeH={hole.Height:0} panelH={panel.Height:0} panelA={panelCenter.A}");
     }
 
+    private static void AssertSettingsAtomicBackupRecovery()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"vpr-settings-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "settings.json");
+            var s1 = new AppSettings { DataRoot = @"D:\MyVocalLibrary", AccentColorHex = "#3B8EEA" };
+            s1.SaveTo(path);
+            var s2 = new AppSettings { DataRoot = @"D:\MyVocalLibrary", AccentColorHex = "#E04B7A", PitchQualityOpen = true };
+            s2.SaveTo(path);
+            if (!File.Exists(path + ".bak"))
+                throw new InvalidOperationException("AppSettings.SaveTo did not create .bak backup.");
+            // Truncate main settings.json to 0 bytes (simulating disk-full crash) and verify DataRoot survives via .bak!
+            File.WriteAllText(path, "");
+            var recovered = AppSettings.LoadFrom(path);
+            if (recovered.DataRoot != @"D:\MyVocalLibrary")
+                throw new InvalidOperationException($"AppSettings backup recovery lost DataRoot: got '{recovered.DataRoot}'");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
     public static async Task<int> RunAsync(string[] args)
     {
+        AssertSettingsAtomicBackupRecovery();
         string outDir = args[0];
         Directory.CreateDirectory(outDir);
         string? tempDemoRoot = null;
@@ -424,6 +450,62 @@ internal static class Snapshot
                 Save(RenderTrueAlpha(rootEl, 1), Path.Combine(outDir, "6b-editor-pitch-overlay.png"));
                 Crop(fullExpanded, rootEl, tl, Path.Combine(outDir, "16-timeline-pitch-2x.png"));
                 Crop(fullExpanded, rootEl, controls, Path.Combine(outDir, "11b-mix-tune-open-2x.png"));
+
+                // State 4b: Phase B Editor Offline Acoustic Mirror (bleed-cancelled spectrogram + Mel diff + 2D reference map).
+                ed.SetTuneDrawerOpen(false);
+                var capMirror = (VoiceQualityControl)win.FindName("VoiceQualityMirror");
+                var edMirror = (VoiceQualityControl)ed.FindName("EditorQualityMirror");
+                var edQualityBorder = (FrameworkElement)ed.FindName("EditorQualityBorder");
+                edMirror.LoadSnapshotAnchors(capMirror.Anchors.ToList(), selectedId: capMirror.Anchors.FirstOrDefault()?.Id);
+
+                // Synthesize a clean 36s vocal+bleed take matching the active selection [30.0..34.5] so Phase B renders real data!
+                const int srOff = SessionAudio.Rate;
+                int offN = srOff * 36;
+                var offBack = new float[offN];
+                var offMic = new float[offN];
+                var rngOff = new Random(77);
+                double lpOff = 0;
+                for (int i = 0; i < offN; i++)
+                {
+                    double w = rngOff.NextDouble() * 2 - 1;
+                    lpOff = lpOff * 0.55 + w * 0.45;
+                    offBack[i] = (float)(0.18 * lpOff + 0.08 * w);
+                    if (i >= 200) offMic[i] = 0.30f * offBack[i - 200] - 0.12f * offBack[Math.Max(0, i - 800)];
+                }
+                double[] edAmps = [0.95, 0.56, 0.34, 0.21, 0.14, 0.28, 0.36, 0.30, 0.20, 0.09];
+                double phaseOff = 0;
+                for (int i = srOff * 27; i < srOff * 35; i++)
+                {
+                    double t = i / (double)srOff;
+                    double hz = t < 31.2 ? 392.0 : 415.3 * (1.0 + 0.012 * Math.Sin(2 * Math.PI * 5.4 * (t - 31.2)));
+                    phaseOff += 2 * Math.PI * hz / srOff;
+                    double s = 0;
+                    for (int h = 0; h < edAmps.Length; h++)
+                        s += edAmps[h] * Math.Sin(phaseOff * (h + 1) + h * 0.35);
+                    offMic[i] += (float)(s * 0.16);
+                }
+                var offPitch = new float[36 * 50];
+                for (int i = 27 * 50; i < 35 * 50; i++)
+                    offPitch[i] = (i / 50.0) < 31.2 ? 67.0f : 68.05f;
+                var offInspector = OfflineVoiceInspector.BuildFromAligned(
+                    offMic, offBack, srOff, vocalPlacement: 0,
+                    new VocalPitchTrack { Midi = offPitch, MinMidi = 60, MaxMidi = 74, Channel = MicChannel.Left });
+                ed.SetInspectorForSnapshot(offInspector, open: true);
+                edMirror.ViewMode = VoiceMirrorViewMode.Spectrogram;
+                await Task.Delay(250);
+
+                var edPhaseBTrue = RenderTrueAlpha(rootEl, 1);
+                if (video.ActualHeight < 125)
+                    throw new InvalidOperationException($"Editor Video squeezed too short with Phase B open: {video.ActualHeight:0}px");
+                if (edQualityBorder.ActualHeight < 140)
+                    throw new InvalidOperationException($"EditorQualityBorder too short: {edQualityBorder.ActualHeight:0}px");
+                Save(edPhaseBTrue, Path.Combine(outDir, "6c-editor-quality.png"));
+                Crop(RenderTrueAlpha(rootEl, 2), rootEl, edQualityBorder, Path.Combine(outDir, "19-editor-quality-2x.png"));
+
+                edMirror.ViewMode = VoiceMirrorViewMode.Envelope;
+                await Task.Delay(120);
+                Crop(RenderTrueAlpha(rootEl, 2), rootEl, edQualityBorder, Path.Combine(outDir, "19b-editor-quality-envelope-2x.png"));
+                ed.SetQualityMirror(false, save: false);
             }
         }
 

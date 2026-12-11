@@ -425,30 +425,68 @@ public static class VoiceReferenceStore
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
+    /// <summary>Raised whenever persisted anchors are updated so Capture &amp; Editor mirrors stay in sync.</summary>
+    public static event Action? AnchorsChanged;
+
     private static string StorePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "VocalPracticeRecorder",
         "voice-anchors.json");
 
-    public static List<VoiceReferenceAnchor> Load()
+    public static List<VoiceReferenceAnchor> Load() => LoadFrom(StorePath);
+
+    public static List<VoiceReferenceAnchor> LoadFrom(string path)
     {
+        if (TryLoad(path, out var list)) return list;
+        string bak = path + ".bak";
+        if (TryLoad(bak, out var recovered))
+        {
+            try { File.Copy(bak, path, overwrite: true); } catch { }
+            return recovered;
+        }
+        return [];
+    }
+
+    private static bool TryLoad(string path, out List<VoiceReferenceAnchor> anchors)
+    {
+        anchors = [];
+        if (!File.Exists(path)) return false;
         try
         {
-            if (!File.Exists(StorePath)) return [];
-            var list = JsonSerializer.Deserialize<List<VoiceReferenceAnchor>>(File.ReadAllText(StorePath), JsonOpts);
-            return list?.Where(a => a.MelProfile.Length == VoiceQualityReading.MelBandCount).ToList() ?? [];
+            string raw = File.ReadAllText(path);
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            var list = JsonSerializer.Deserialize<List<VoiceReferenceAnchor>>(raw, JsonOpts);
+            if (list == null) return false;
+            anchors = list.Where(a => a.MelProfile.Length == VoiceQualityReading.MelBandCount).ToList();
+            return true;
         }
-        catch { return []; }
+        catch { return false; }
     }
 
     public static void Save(IReadOnlyList<VoiceReferenceAnchor> anchors, bool persist = true)
     {
         if (!persist) return;
+        SaveTo(StorePath, anchors);
+        AnchorsChanged?.Invoke();
+    }
+
+    public static void SaveTo(string path, IReadOnlyList<VoiceReferenceAnchor> anchors)
+    {
+        string tmp = $"{path}.{Environment.ProcessId}.tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(StorePath)!);
-            File.WriteAllText(StorePath, JsonSerializer.Serialize(anchors, JsonOpts));
+            string json = JsonSerializer.Serialize(anchors, JsonOpts);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(tmp, json);
+            if (File.Exists(path) && new FileInfo(path).Length > 2)
+            {
+                try { File.Copy(path, path + ".bak", overwrite: true); } catch { }
+            }
+            File.Move(tmp, path, overwrite: true);
         }
-        catch { }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        }
     }
 }

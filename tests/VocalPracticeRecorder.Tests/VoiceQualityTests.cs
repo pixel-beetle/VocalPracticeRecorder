@@ -464,4 +464,92 @@ public sealed class VoiceQualityTests
         Assert.True(MaxAround(2640.0) > 120, $"H6 (2.64 kHz) ring peak should be bright, got {MaxAround(2640.0)}");
         Assert.True(col[RowOf(660.0)] < 60, $"Inter-harmonic valley at 660 Hz should stay dark, got {col[RowOf(660.0)]}");
     }
+
+    [Fact]
+    public void OfflineVoiceInspector_CancelsBleedAndInspectsPlayheadAndSelection()
+    {
+        const double totalSec = 3.8;
+        int totalN = (int)(Sr * totalSec);
+
+        // 1. Broadband backing track + 3-tap loudspeaker room bleed (with 1.1 s intro for fast AEC convergence).
+        var backing = new float[totalN];
+        var rng = new Random(99);
+        double lp = 0;
+        for (int i = 0; i < totalN; i++)
+        {
+            double t = i / (double)Sr;
+            double w = rng.NextDouble() * 2.0 - 1.0;
+            lp = lp * 0.55 + w * 0.45;
+            backing[i] = (float)(0.24 * lp + 0.10 * w + 0.15 * Math.Sin(2 * Math.PI * 220.0 * t)) * 0.6f;
+        }
+
+        var mic = new float[totalN];
+        int tap0 = (int)(Sr * 0.004), tap1 = (int)(Sr * 0.017), tap2 = (int)(Sr * 0.036);
+        for (int i = 0; i < totalN; i++)
+        {
+            double e = 0;
+            if (i >= tap0) e += 0.34 * backing[i - tap0];
+            if (i >= tap1) e += -0.15 * backing[i - tap1];
+            if (i >= tap2) e += 0.07 * backing[i - tap2];
+            mic[i] = (float)e;
+        }
+
+        // 2. Add chest-heavy F4 (1.2..2.3 s) followed by bright chest-less head G#4 (2.5..3.6 s).
+        var chestSeg = SynthVoice(349.23, 1.1, [0.75, 1.00, 0.85, 0.58, 0.32, 0.16, 0.12]);
+        var headSeg = SynthVoice(415.30, 1.1, [1.00, 0.14, 0.08, 0.06, 0.08, 0.22, 0.40, 0.38, 0.28]);
+        int s1 = (int)(Sr * 1.2), s2 = (int)(Sr * 2.5);
+        for (int i = 0; i < chestSeg.Length && s1 + i < totalN; i++) mic[s1 + i] += chestSeg[i];
+        for (int i = 0; i < headSeg.Length && s2 + i < totalN; i++) mic[s2 + i] += headSeg[i];
+
+        var pitchTrack = VocalPitchTrack.Analyze(mic, Sr, MicChannel.Left);
+        var inspector = OfflineVoiceInspector.BuildFromAligned(mic, backing, Sr, vocalPlacement: 0, pitchTrack);
+
+        Assert.True(inspector.BleedCancelled, "Expected speaker bleed cancellation to activate on echo-contaminated take");
+        Assert.True(inspector.EstimatedBleedAttenuationDb >= 12.0, $"Expected >= 12 dB attenuation, got {inspector.EstimatedBleedAttenuationDb:0.0} dB");
+
+        var chestFrame = inspector.Inspect(playheadSec: 1.75, selection: null);
+        var headSelFrame = inspector.Inspect(playheadSec: 2.6, selection: new TimeRange(2.6, 3.4));
+
+        Assert.False(chestFrame.IsSelection);
+        Assert.True(chestFrame.Reading.IsVoiced);
+        Assert.True(headSelFrame.IsSelection);
+        Assert.NotNull(headSelFrame.SelectionFractions);
+        Assert.True(headSelFrame.Reading.IsVoiced);
+        Assert.True(headSelFrame.TrailPoints.Count >= 4);
+
+        double timbreGapDb = PersonalReferenceProjection.DistanceDb(
+            chestFrame.Reading.MelProfile, chestFrame.Reading.HnrDb,
+            headSelFrame.Reading.MelProfile, headSelFrame.Reading.HnrDb);
+        Assert.True(timbreGapDb > 6.0,
+            $"Bleed-cancelled offline inspector should clearly separate chest vs bright head (> 6 dB), got {timbreGapDb:0.0} dB");
+    }
+
+    [Fact]
+    public void VoiceReferenceStore_AtomicSaveAndBackupRecovery_SurvivesTruncatedFile()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"vpr-anchor-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string path = Path.Combine(dir, "voice-anchors.json");
+            var mel = Enumerable.Range(0, VoiceQualityReading.MelBandCount).Select(i => (float)(i - 16) * 0.25f).ToArray();
+            var a1 = new VoiceReferenceAnchor { Name = "厚胸声", ColorHex = "#4AA3F0", HnrDb = 26, MelProfile = mel };
+            var a2 = new VoiceReferenceAnchor { Name = "亮头声", ColorHex = "#F5B73B", HnrDb = 24, MelProfile = mel };
+
+            // First save writes main file; second save rotates previous valid file into .bak.
+            VoiceReferenceStore.SaveTo(path, [a1]);
+            VoiceReferenceStore.SaveTo(path, [a1, a2]);
+            Assert.True(File.Exists(path + ".bak"));
+
+            // Simulate a disk-full truncation of the main file -> LoadFrom must recover cleanly from .bak!
+            File.WriteAllText(path, "");
+            var recovered = VoiceReferenceStore.LoadFrom(path);
+            Assert.NotEmpty(recovered);
+            Assert.Equal("厚胸声", recovered[0].Name);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

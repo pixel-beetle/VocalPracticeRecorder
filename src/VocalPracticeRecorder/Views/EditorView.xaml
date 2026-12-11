@@ -2,11 +2,13 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:ed="clr-namespace:VocalPracticeRecorder.Editing"
+             xmlns:views="clr-namespace:VocalPracticeRecorder.Views"
              Focusable="True" FocusVisualStyle="{x:Null}">
     <Grid Margin="14,10,14,12">
         <Grid.RowDefinitions>
-            <RowDefinition Height="*" MinHeight="170" />
-            <RowDefinition Height="162" />
+            <RowDefinition Height="*" MinHeight="130" />
+            <RowDefinition x:Name="TimelineRow" Height="162" />
+            <RowDefinition x:Name="QualityRow" Height="0" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
@@ -21,8 +23,15 @@
             <ed:TimelineControl x:Name="Timeline" ToolTipService.InitialShowDelay="800" />
         </Border>
 
+        <!-- Phase B: Collapsible Offline Acoustic Mirror (bleed-cancelled spectrogram + Mel diff + 2D personal reference map) -->
+        <Border x:Name="EditorQualityBorder" Grid.Row="2" Margin="0,8,0,0" CornerRadius="6" ClipToBounds="True"
+                Background="#161920" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" Visibility="Collapsed">
+            <views:VoiceQualityControl x:Name="EditorQualityMirror"
+                                       ToolTip="点击语图可定位播放头 · 拖动时间轴选区可分析整段音色并「+ 采选区」为参照" />
+        </Border>
+
         <!-- Bottom Controls: Clear 3-tier hierarchy (Hero Transport -> Compact Mix & On-Demand Tune -> Export) -->
-        <StackPanel x:Name="ControlsPanel" Grid.Row="2" Margin="0,10,0,0">
+        <StackPanel x:Name="ControlsPanel" Grid.Row="3" Margin="0,10,0,0">
 
             <!-- Tier 1: Hero Play + Timecode on Left, Subtle Edit Tools on Right -->
             <DockPanel LastChildFill="False">
@@ -93,6 +102,8 @@
                             ToolTip="检测到的候选延迟，点一下试听，不对按 Ctrl+Z 撤销" />
                     <ToggleButton x:Name="PitchOverlayToggle" Style="{StaticResource SubtlePillToggle}" Click="OnTogglePitchOverlay"
                                   Margin="0,0,6,0" Content="音高" ToolTip="在人声波形上叠加音高曲线" />
+                    <ToggleButton x:Name="QualityMirrorToggle" Style="{StaticResource SubtlePillToggle}" Click="OnToggleQualityMirror"
+                                  Margin="0,0,6,0" Content="音质" ToolTip="展开/收起离线声学镜（自动剥离外放伴奏串音 · 语图 · 个人参照系）" />
                     <ToggleButton x:Name="TuneToggle" Style="{StaticResource SubtlePillToggle}" Click="OnToggleTune"
                                   ToolTip="人声对齐、轻润色与输入通道（键盘 ← → ±10ms，Shift ±50ms）">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

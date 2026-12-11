@@ -28,7 +28,13 @@ public partial class EditorView : UserControl
     private string? _lastExport;
     private CancellationTokenSource? _exportCts;
     private CancellationTokenSource? _pitchCts;
+    private CancellationTokenSource? _inspectCts;
     private VocalPitchTrack? _pitchTrack;
+    private OfflineVoiceInspector? _inspector;
+    private MicChannel _inspectorChannel;
+    private double _inspectorOffsetMs;
+    private bool _qualityOpen;
+    private int _qualityTickCounter;
 
     /// <summary>Raised after edit/split/export changes are saved, so the library can refresh.</summary>
     public event Action<SessionInfo, bool>? SessionChanged;
@@ -51,6 +57,9 @@ public partial class EditorView : UserControl
         PolishToggle.IsChecked = s.Edit.VocalPolish;
         PitchOverlayToggle.IsChecked = settings.EditorPitchOverlay;
         Timeline.ShowPitchOverlay = settings.EditorPitchOverlay;
+        EditorQualityMirror.ConfigurePersistence(settings.Persist);
+        EditorQualityMirror.PromptRename = PromptVoiceAnchorName;
+        EditorQualityMirror.SeekRequested += t => Seek(t);
         BurnPitchCheck.IsChecked = settings.ExportBurnPitch;
         ExportKindBox.SelectedIndex = settings.LastExportKind switch
         {
@@ -84,6 +93,7 @@ public partial class EditorView : UserControl
         _saveTimer.Stop();
 
         Seek(s.Edit.TrimStart);
+        SetQualityMirror(settings.EditorQualityOpen, save: false);
         UpdateTexts();
         _loading = false;
         Loaded += (_, _) => Focus();
@@ -99,6 +109,7 @@ public partial class EditorView : UserControl
         Video.Position = TimeSpan.FromSeconds(t);
         Timeline.Playhead = t;
         TimeText.Text = Library.FormatTimecode(t);
+        RefreshQualityMirror();
     }
 
     private void UpdatePlayGlyph(bool playing)
@@ -143,6 +154,8 @@ public partial class EditorView : UserControl
         Timeline.Playhead = pos;
         Timeline.EnsureVisible(pos);
         TimeText.Text = Library.FormatTimecode(pos);
+        if (_qualityOpen && ++_qualityTickCounter % 2 == 0)
+            RefreshQualityMirror();
         long jumps = _engine.JumpCount;
         if (_videoPlaying && jumps != _lastJumps)
         {
@@ -192,6 +205,8 @@ public partial class EditorView : UserControl
     {
         UpdateTexts();
         Timeline.Refresh();
+        if (_qualityOpen && (_inspector == null || _inspectorChannel != _s.Edit.MicChannel || Math.Abs(_s.Edit.VocalOffsetMs - _inspectorOffsetMs) > 15.0))
+            StartInspectorAnalysis();
         _saveTimer.Stop();
         _saveTimer.Start();
     }
@@ -280,6 +295,7 @@ public partial class EditorView : UserControl
     {
         DeleteSelButton.IsEnabled = Timeline.Selection != null;
         UpdateTexts();
+        RefreshQualityMirror();
     }
 
     private void DeleteSelection()
@@ -354,6 +370,7 @@ public partial class EditorView : UserControl
         Timeline.SetVocalPeaks(new Peaks(_audio.MicMono(_s.Edit.MicChannel)));
         if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(_s.Edit.MicChannel);
         StartPitchAnalysis(_s.Edit.MicChannel);
+        if (_qualityOpen) StartInspectorAnalysis();
         MarkDirty();
     }
 
@@ -390,6 +407,103 @@ public partial class EditorView : UserControl
         Timeline.SetVocalPitch(track);
     }
 
+    internal void SetInspectorForSnapshot(OfflineVoiceInspector inspector, bool open = true)
+    {
+        _inspector = inspector;
+        _inspectorChannel = _s.Edit.MicChannel;
+        _inspectorOffsetMs = _s.Edit.VocalOffsetMs;
+        SetQualityMirror(open, save: false, skipRebuild: true);
+        RefreshQualityMirror();
+    }
+
+    private void OnToggleQualityMirror(object sender, RoutedEventArgs e)
+    {
+        SetQualityMirror(QualityMirrorToggle.IsChecked == true, save: true);
+        Focus();
+    }
+
+    internal void SetQualityMirror(bool open, bool save = true, bool skipRebuild = false)
+    {
+        _qualityOpen = open;
+        QualityMirrorToggle.IsChecked = open;
+        EditorQualityBorder.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        QualityRow.Height = open ? new GridLength(154) : new GridLength(0);
+        TimelineRow.Height = open ? new GridLength(146) : new GridLength(162);
+        if (save)
+        {
+            _settings.EditorQualityOpen = open;
+            _settings.Save();
+        }
+        if (open)
+        {
+            if (!skipRebuild && (_inspector == null || _inspectorChannel != _s.Edit.MicChannel || Math.Abs(_s.Edit.VocalOffsetMs - _inspectorOffsetMs) > 15.0))
+                StartInspectorAnalysis();
+            else
+                RefreshQualityMirror();
+        }
+        else
+        {
+            _inspectCts?.Cancel();
+        }
+    }
+
+    private void StartInspectorAnalysis()
+    {
+        _inspectCts?.Cancel();
+        _inspectCts?.Dispose();
+        _inspectCts = new CancellationTokenSource();
+        var ct = _inspectCts.Token;
+        var ch = _s.Edit.MicChannel;
+        double offsetMs = _s.Edit.VocalOffsetMs;
+        var pitchTrack = _pitchTrack;
+        EditorQualityMirror.SetOfflineBusy("去串音中…");
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var insp = OfflineVoiceInspector.Build(_s, _audio, ch, pitchTrack, ct);
+                if (ct.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (ct.IsCancellationRequested || !_qualityOpen || _s.Edit.MicChannel != ch) return;
+                    _inspector = insp;
+                    _inspectorChannel = ch;
+                    _inspectorOffsetMs = offsetMs;
+                    RefreshQualityMirror();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Log.Error("offline-voice-inspect", ex);
+                Dispatcher.BeginInvoke(() => EditorQualityMirror.SetOfflineBusy(null));
+            }
+        }, ct);
+    }
+
+    private void RefreshQualityMirror()
+    {
+        if (!_qualityOpen || _inspector == null) return;
+        var frame = _inspector.Inspect(Timeline.Playhead, Timeline.Selection);
+        EditorQualityMirror.UpdateOffline(frame, _inspector.BleedCancelled, _inspector.EstimatedBleedAttenuationDb);
+    }
+
+    private string? PromptVoiceAnchorName(string current, string title)
+    {
+        var owner = Window.GetWindow(this);
+        bool prevTopmost = owner?.Topmost ?? false;
+        if (owner != null) owner.Topmost = false;
+        try
+        {
+            var dlg = new RenameDialog(current, groupCount: 1, title: title) { Owner = owner };
+            return dlg.ShowDialog() == true ? dlg.Value : null;
+        }
+        finally
+        {
+            if (owner != null) owner.Topmost = prevTopmost;
+        }
+    }
+
     private void StartPitchAnalysis(MicChannel ch)
     {
         _pitchCts?.Cancel();
@@ -408,6 +522,11 @@ public partial class EditorView : UserControl
                     if (ct.IsCancellationRequested || _s.Edit.MicChannel != ch) return;
                     _pitchTrack = track;
                     Timeline.SetVocalPitch(track);
+                    if (_inspector != null)
+                    {
+                        _inspector.AttachPitchTrack(track);
+                        RefreshQualityMirror();
+                    }
                 });
             }
             catch (OperationCanceledException) { }
@@ -668,6 +787,7 @@ public partial class EditorView : UserControl
         if (_saveTimer.IsEnabled) SaveNow();
         _exportCts?.Cancel();
         _pitchCts?.Cancel();
+        _inspectCts?.Cancel();
         _engine.Dispose();
         Video.Stop();
         Video.Close();

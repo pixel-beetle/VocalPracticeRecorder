@@ -53,6 +53,9 @@ public sealed class VoiceQualityControl : FrameworkElement
     private static readonly SolidColorBrush SamplingAmberBrush = Freeze(Color.FromRgb(0xF5, 0xB7, 0x3B));
     private static readonly SolidColorBrush DiffPosBrush = Freeze(Color.FromArgb(0x36, 0x3E, 0xCF, 0x8E));
     private static readonly SolidColorBrush DiffNegBrush = Freeze(Color.FromArgb(0x36, 0xF0, 0x6E, 0x6E));
+    private static readonly SolidColorBrush CleanBadgeBg = Freeze(Color.FromArgb(0x28, 0x3E, 0xCF, 0x8E));
+    private static readonly SolidColorBrush CleanBadgeText = Freeze(Color.FromRgb(0x6C, 0xE2, 0xAC));
+    private static readonly SolidColorBrush OfflineUnselectedDimBrush = Freeze(Color.FromArgb(0x88, 0x0C, 0x0E, 0x13));
 
     private static readonly Pen DividerPen = Freeze(new Pen(Freeze(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)), 1));
     private static readonly Pen PlotBorderPen = Freeze(new Pen(Freeze(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)), 1));
@@ -63,6 +66,8 @@ public sealed class VoiceQualityControl : FrameworkElement
     private static readonly Pen TetherPen = Freeze(new Pen(Freeze(Color.FromArgb(0x46, 0xFF, 0xFF, 0xFF)), 1) { DashStyle = DashStyles.Dot });
     private static readonly Pen SelectionRingPen = Freeze(new Pen(WhiteCoreBrush, 1.8));
     private static readonly Pen ZeroDbPen = Freeze(new Pen(Freeze(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)), 1) { DashStyle = DashStyles.Dash });
+    private static readonly Pen OfflinePlayheadPen = Freeze(new Pen(Freeze(Color.FromArgb(0xDC, 0xFF, 0xFF, 0xFF)), 1.4));
+    private static readonly Pen OfflineSelEdgePen = Freeze(new Pen(Freeze(Color.FromArgb(0xB8, 0xFF, 0xFF, 0xFF)), 1.0));
 
     // 256-entry perceptually uniform dark-slate -> indigo -> rose -> amber -> warm-white spectrogram LUT (BGRA).
     private static readonly uint[] SpecLut = BuildSpectrogramLut();
@@ -95,6 +100,21 @@ public sealed class VoiceQualityControl : FrameworkElement
     private bool _backingPlaying;
     private bool _frozen;
     private VoiceMirrorViewMode _viewMode = VoiceMirrorViewMode.Spectrogram;
+
+    // Phase B offline inspection state (reuses the exact same spectrogram, envelope diff, and 2D reference map).
+    private bool _offlineMode;
+    private double _offlineWinStart, _offlineWinEnd = 6.0;
+    private double? _offlinePlayheadFrac = 0.5;
+    private (double Start, double End)? _offlineSelectionFracs;
+    private string? _offlineStatusBadge;
+    private bool _offlineStatusWarning;
+    private string? _offlineBusyText;
+    private string? _offlineNoticeText;
+    private DateTime _offlineNoticeUntil;
+    private bool _isSelectionSummary;
+
+    /// <summary>Raised in offline mode when the user clicks inside the spectrogram to jump to a timestamp.</summary>
+    public event Action<double>? SeekRequested;
 
     // Interactive hit-test regions updated during OnRender.
     private Rect _specTabRect;
@@ -158,6 +178,7 @@ public sealed class VoiceQualityControl : FrameworkElement
     {
         RefreshThemeBrushes();
         ThemeManager.ThemeChanged += OnThemeChanged;
+        VoiceReferenceStore.AnchorsChanged += OnExternalAnchorsChanged;
         if (_persistAnchors && !_anchorsLoaded)
         {
             _anchorsLoaded = true;
@@ -170,6 +191,92 @@ public sealed class VoiceQualityControl : FrameworkElement
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         ThemeManager.ThemeChanged -= OnThemeChanged;
+        VoiceReferenceStore.AnchorsChanged -= OnExternalAnchorsChanged;
+    }
+
+    private void OnExternalAnchorsChanged()
+    {
+        if (!_persistAnchors) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            _anchors.Clear();
+            _anchors.AddRange(VoiceReferenceStore.Load());
+            RebuildProjection();
+            if (_live.IsVoiced && _live.MelProfile.Length == VoiceQualityReading.MelBandCount && _projection.Count > 0)
+                _projectedLive = _projection.Project(_live.MelProfile, _live.HnrDb);
+            InvalidateVisual();
+        });
+    }
+
+    /// <summary>Displays a non-blocking offline loading status (e.g. while SpeakerBleedCanceller runs).</summary>
+    public void SetOfflineBusy(string? text)
+    {
+        _offlineMode = true;
+        _offlineBusyText = text;
+        if (text != null)
+        {
+            _live = VoiceQualityReading.Silent;
+            _projectedLive = default;
+            _trail.Clear();
+            Array.Clear(_specColumns);
+            UpdateSpectrogramBitmap();
+        }
+        InvalidateVisual();
+    }
+
+    /// <summary>Updates the mirror with an offline bleed-cancelled inspection frame from EditorView (Phase B).</summary>
+    public void UpdateOffline(OfflineInspectionFrame frame, bool bleedCancelled, double bleedAttenDb)
+    {
+        _offlineMode = true;
+        _offlineBusyText = null;
+        _frozen = false;
+        _live = frame.Reading;
+        _offlineWinStart = frame.WindowStartSeconds;
+        _offlineWinEnd = frame.WindowEndSeconds;
+        _offlinePlayheadFrac = frame.PlayheadFraction;
+        _offlineSelectionFracs = frame.SelectionFractions;
+        _isSelectionSummary = frame.IsSelection;
+
+        if (frame.BleedConfidence < 0.45 && _live.IsVoiced)
+        {
+            _offlineStatusBadge = "串音偏大";
+            _offlineStatusWarning = true;
+        }
+        else if (bleedCancelled)
+        {
+            _offlineStatusBadge = bleedAttenDb >= 5.0 ? $"已去串音 -{bleedAttenDb:0}dB" : "已去串音";
+            _offlineStatusWarning = false;
+        }
+        else
+        {
+            _offlineStatusBadge = null;
+            _offlineStatusWarning = false;
+        }
+
+        if (frame.SpectrogramColumns.Length == _specColumns.Length)
+        {
+            Array.Copy(frame.SpectrogramColumns, _specColumns, _specColumns.Length);
+            UpdateSpectrogramBitmap();
+        }
+
+        _trail.Clear();
+        if (_projection.Count > 0)
+        {
+            foreach (var (mel, hnr) in frame.TrailPoints)
+            {
+                var p = _projection.Project(mel, hnr);
+                if (p.IsValid) _trail.Add((p.X, p.Y));
+            }
+            _projectedLive = _live.IsVoiced && _live.MelProfile.Length == VoiceQualityReading.MelBandCount
+                ? _projection.Project(_live.MelProfile, _live.HnrDb)
+                : default;
+        }
+        else
+        {
+            _projectedLive = default;
+        }
+
+        InvalidateVisual();
     }
 
     private void OnThemeChanged()
@@ -335,7 +442,14 @@ public sealed class VoiceQualityControl : FrameworkElement
         }
         if (_sampleBtnRect.Contains(p))
         {
-            if (_sampler.IsActive) _sampler.Cancel();
+            if (_offlineMode)
+            {
+                CaptureOfflineAnchor(replaceAnchorId: null);
+            }
+            else if (_sampler.IsActive)
+            {
+                _sampler.Cancel();
+            }
             else
             {
                 _frozen = false;
@@ -358,10 +472,48 @@ public sealed class VoiceQualityControl : FrameworkElement
 
         if (_leftPlotRect.Contains(p))
         {
-            _frozen = !_frozen;
-            InvalidateVisual();
+            if (_offlineMode)
+            {
+                if (_viewMode == VoiceMirrorViewMode.Spectrogram && _offlineWinEnd > _offlineWinStart)
+                {
+                    double frac = Math.Clamp((p.X - _leftPlotRect.Left) / Math.Max(1.0, _leftPlotRect.Width), 0.0, 1.0);
+                    SeekRequested?.Invoke(_offlineWinStart + frac * (_offlineWinEnd - _offlineWinStart));
+                }
+            }
+            else
+            {
+                _frozen = !_frozen;
+                InvalidateVisual();
+            }
             e.Handled = true;
         }
+    }
+
+    private void CaptureOfflineAnchor(string? replaceAnchorId)
+    {
+        if (!_live.IsVoiced || _live.MelProfile.Length != VoiceQualityReading.MelBandCount)
+        {
+            _offlineNoticeText = "请先停在有声处";
+            _offlineNoticeUntil = DateTime.UtcNow.AddSeconds(2.0);
+            return;
+        }
+        var existing = replaceAnchorId != null ? _anchors.FirstOrDefault(a => a.Id == replaceAnchorId) : null;
+        string defaultName = existing?.Name ?? $"参照 {_anchors.Count + 1}";
+        string colorHex = existing?.ColorHex ?? VoiceReferenceStore.Palette[_anchors.Count % VoiceReferenceStore.Palette.Length];
+        var anchor = new VoiceReferenceAnchor
+        {
+            Id = replaceAnchorId ?? Guid.NewGuid().ToString("N")[..8],
+            Name = defaultName,
+            ColorHex = colorHex,
+            MeanPitchHz = _live.FrequencyHz,
+            HnrDb = _live.HnrDb,
+            CentroidHz = _live.CentroidHz,
+            RingRatioDb = _live.RingRatioDb,
+            MelProfile = (float[])_live.MelProfile.Clone(),
+        };
+        CompleteAnchorCapture(anchor, isReplacement: existing != null);
+        if (_projection.Count > 0)
+            _projectedLive = _projection.Project(_live.MelProfile, _live.HnrDb);
     }
 
     protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
@@ -380,8 +532,13 @@ public sealed class VoiceQualityControl : FrameworkElement
                 _selectedAnchorId = hitId;
                 var miRename = new MenuItem { Header = $"重命名「{anchor.Name}」…" };
                 miRename.Click += (_, _) => RenameAnchor(hitId);
-                var miResample = new MenuItem { Header = $"重新采样覆盖「{anchor.Name}」" };
-                miResample.Click += (_, _) => { _frozen = false; _sampler.Start(hitId); InvalidateVisual(); };
+                var miResample = new MenuItem { Header = _offlineMode ? $"用当前片段覆盖「{anchor.Name}」" : $"重新采样覆盖「{anchor.Name}」" };
+                miResample.Click += (_, _) =>
+                {
+                    if (_offlineMode) CaptureOfflineAnchor(hitId);
+                    else { _frozen = false; _sampler.Start(hitId); }
+                    InvalidateVisual();
+                };
                 var miDelete = new MenuItem { Header = $"删除「{anchor.Name}」" };
                 miDelete.Click += (_, _) => DeleteAnchor(hitId);
                 menu.Items.Add(miRename);
@@ -391,8 +548,13 @@ public sealed class VoiceQualityControl : FrameworkElement
             }
         }
 
-        var miAdd = new MenuItem { Header = "+ 采样新参照" };
-        miAdd.Click += (_, _) => { _frozen = false; _sampler.Start(); InvalidateVisual(); };
+        var miAdd = new MenuItem { Header = _offlineMode ? "+ 采样当前片段为参照" : "+ 采样新参照" };
+        miAdd.Click += (_, _) =>
+        {
+            if (_offlineMode) CaptureOfflineAnchor(null);
+            else { _frozen = false; _sampler.Start(); }
+            InvalidateVisual();
+        };
         menu.Items.Add(miAdd);
 
         if (_anchors.Count > 0)
@@ -476,20 +638,33 @@ public sealed class VoiceQualityControl : FrameworkElement
         _specTabRect = DrawHeaderPill(dc, tabX, headerY, "语图", active: _viewMode == VoiceMirrorViewMode.Spectrogram, hovered: _hoveredControl == "spec", dpi);
         _envTabRect = DrawHeaderPill(dc, _specTabRect.Right + 4, headerY, "包络", active: _viewMode == VoiceMirrorViewMode.Envelope, hovered: _hoveredControl == "env", dpi);
 
-        // Right-side status badge (frozen / speaker bleed / fundamental Hz or active comparison anchor).
-        if (_frozen)
+        // Right-side status badge (busy / frozen / speaker bleed / bleed-cancelled / comparison anchor / H1 Hz).
+        if (_offlineMode && !string.IsNullOrEmpty(_offlineBusyText))
+        {
+            DrawStatusBadge(dc, x0 + w - padR, headerY, _offlineBusyText, _accentSoftBg, _accentSoftText, dpi);
+        }
+        else if (_frozen)
         {
             DrawStatusBadge(dc, x0 + w - padR, headerY, "已定格", _accentSoftBg, _accentSoftText, dpi);
         }
-        else if (_backingPlaying)
+        else if (!_offlineMode && _backingPlaying)
         {
             DrawStatusBadge(dc, x0 + w - padR, headerY, "伴奏中", BleedBadgeBg, BleedBadgeText, dpi);
+        }
+        else if (_offlineMode && _offlineStatusWarning && !string.IsNullOrEmpty(_offlineStatusBadge))
+        {
+            DrawStatusBadge(dc, x0 + w - padR, headerY, _offlineStatusBadge, BleedBadgeBg, BleedBadgeText, dpi);
         }
         else if (_viewMode == VoiceMirrorViewMode.Envelope && SelectedAnchor is { } sel)
         {
             var cmpFt = MakeText($"对比 {sel.Name}", 9.5, UiTypeface, Freeze(ParseColor(sel.ColorHex)), dpi);
             if (_envTabRect.Right + 6 + cmpFt.Width <= x0 + w - padR)
                 dc.DrawText(cmpFt, new Point(x0 + w - padR - cmpFt.Width, headerY + 1));
+        }
+        else if (_offlineMode && !string.IsNullOrEmpty(_offlineStatusBadge))
+        {
+            string badge = (x0 + w - padR) - _envTabRect.Right >= 120 ? _offlineStatusBadge : "已去串音";
+            DrawStatusBadge(dc, x0 + w - padR, headerY, badge, CleanBadgeBg, CleanBadgeText, dpi);
         }
         else if (_live.IsVoiced)
         {
@@ -556,15 +731,54 @@ public sealed class VoiceQualityControl : FrameworkElement
             lastLabelY = ly;
         }
 
+        // 3b. Offline playhead cursor & optional dragged selection bracket inside the spectrogram.
+        if (_offlineMode)
+        {
+            if (!string.IsNullOrEmpty(_offlineBusyText))
+            {
+                var busyFt = MakeText("正在剥离外放伴奏串音…", 10.0, UiTypeface, SubtleBrush, dpi);
+                dc.DrawText(busyFt, new Point(plotRect.Left + (plotRect.Width - busyFt.Width) * 0.5, plotRect.Top + (plotRect.Height - busyFt.Height) * 0.5));
+            }
+            else
+            {
+                if (_offlineSelectionFracs is { } sf)
+                {
+                    double sx0 = plotRect.Left + sf.Start * plotRect.Width;
+                    double sx1 = plotRect.Left + sf.End * plotRect.Width;
+                    if (sx1 > sx0 + 1)
+                    {
+                        // Dim the unselected margins outside [sx0, sx1] so the inspected note stays at 100% contrast.
+                        if (sx0 > plotRect.Left)
+                            dc.DrawRectangle(OfflineUnselectedDimBrush, null, new Rect(plotRect.Left, plotRect.Top, sx0 - plotRect.Left, plotRect.Height));
+                        if (sx1 < plotRect.Right)
+                            dc.DrawRectangle(OfflineUnselectedDimBrush, null, new Rect(sx1, plotRect.Top, plotRect.Right - sx1, plotRect.Height));
+                        dc.DrawLine(OfflineSelEdgePen, new Point(sx0, plotRect.Top), new Point(sx0, plotRect.Bottom));
+                        dc.DrawLine(OfflineSelEdgePen, new Point(sx1, plotRect.Top), new Point(sx1, plotRect.Bottom));
+                    }
+                }
+                if (_offlinePlayheadFrac is { } pf)
+                {
+                    double px = plotRect.Left + pf * plotRect.Width;
+                    dc.DrawLine(OfflinePlayheadPen, new Point(px, plotRect.Top), new Point(px, plotRect.Bottom));
+                }
+            }
+        }
+
         dc.Pop();
 
-        // 4. Bottom 6-second time axis (aligned with the 6 s PitchMonitor right beside it).
+        // 4. Bottom time axis (real take timestamps in offline mode, -6s..现在 in live mode).
         double axisY = plotRect.Bottom + 2;
-        (double frac, string label)[] ticks = [(0.0, "-6s"), (1.0 / 3.0, "-4s"), (2.0 / 3.0, "-2s"), (1.0, "现在")];
+        (double frac, string label)[] ticks = _offlineMode
+            ? [
+                (0.0, Library.FormatDuration(_offlineWinStart)),
+                (0.5, Library.FormatDuration(0.5 * (_offlineWinStart + _offlineWinEnd))),
+                (1.0, Library.FormatDuration(_offlineWinEnd)),
+              ]
+            : [(0.0, "-6s"), (1.0 / 3.0, "-4s"), (2.0 / 3.0, "-2s"), (1.0, "现在")];
         double lastRight = double.NegativeInfinity;
         foreach (var (frac, label) in ticks)
         {
-            var ft = MakeText(label, 8.5, frac < 1.0 ? MonoTypeface : UiTypeface, MutedBrush, dpi);
+            var ft = MakeText(label, 8.5, (_offlineMode || frac < 1.0) ? MonoTypeface : UiTypeface, MutedBrush, dpi);
             double lx = frac == 0.0 ? plotRect.Left
                 : frac == 1.0 ? plotRect.Right - ft.Width
                 : plotRect.Left + plotRect.Width * frac - ft.Width * 0.5;
@@ -693,7 +907,7 @@ public sealed class VoiceQualityControl : FrameworkElement
         double padL = 10, padR = 10;
         double headerY = TopPad;
 
-        // 1. Header: title (or live capture progress) + "+ 采样" / "取消" pill button.
+        // 1. Header: title (or live capture progress / transient offline notice) + "+ 采样" / "取消" pill button.
         if (_sampler.IsActive)
         {
             int pct = (int)Math.Round(_sampler.Progress * 100);
@@ -702,11 +916,19 @@ public sealed class VoiceQualityControl : FrameworkElement
             dc.DrawText(stFt, new Point(x0 + padL, headerY + 1));
             _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, "取消", active: true, hovered: _hoveredControl == "sample", dpi);
         }
+        else if (_offlineMode && _offlineNoticeText != null && DateTime.UtcNow < _offlineNoticeUntil)
+        {
+            var stFt = MakeText(_offlineNoticeText, 9.5, UiTypeface, SamplingAmberBrush, dpi);
+            dc.DrawText(stFt, new Point(x0 + padL, headerY + 1));
+            _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, _isSelectionSummary ? "+ 采选区" : "+ 采样", active: false, hovered: _hoveredControl == "sample", dpi);
+        }
         else
         {
-            var titleFt = MakeText("参照系", 10.5, UiSemiBold, SubtleBrush, dpi);
+            string title = _offlineMode && _isSelectionSummary ? "参照系 · 选区" : "参照系";
+            var titleFt = MakeText(title, 10.5, UiSemiBold, SubtleBrush, dpi);
             dc.DrawText(titleFt, new Point(x0 + padL, headerY + 1));
-            _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, "+ 采样", active: false, hovered: _hoveredControl == "sample", dpi);
+            string btnText = _offlineMode && _isSelectionSummary ? "+ 采选区" : "+ 采样";
+            _sampleBtnRect = DrawHeaderPillRight(dc, x0 + w - padR, headerY, btnText, active: false, hovered: _hoveredControl == "sample", dpi);
         }
 
         // 2. Main 2D Personal Reference Map box.
