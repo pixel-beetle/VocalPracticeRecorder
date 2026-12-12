@@ -86,13 +86,16 @@ public sealed class OfflineVoiceInspector
         VocalPitchTrack? pitchTrack,
         CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         int sr = SessionAudio.Rate;
         int total = (int)Math.Round(session.Duration * sr);
         var rawMic = audio.MicMono(channel);
         var rawBack = audio.BackingMono;
         if (total <= 0) total = Math.Max(rawMic.Length, rawBack.Length);
 
+        ct.ThrowIfCancellationRequested();
         var vocalTimeline = SessionAudio.PlaceOnTimeline(rawMic, session.VocalPlacement, total);
+        ct.ThrowIfCancellationRequested();
         var backTimeline = SessionAudio.PlaceOnTimeline(rawBack, session.BackingPlacement, total);
 
         return BuildFromAligned(vocalTimeline, backTimeline, sr, session.VocalPlacement, pitchTrack, ct);

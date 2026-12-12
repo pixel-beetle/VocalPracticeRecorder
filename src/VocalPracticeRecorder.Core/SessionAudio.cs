@@ -34,21 +34,38 @@ public sealed class SessionAudio
         set => _backingSpace = value;
     }
 
-    private float[]? _micMono;
-    private MicChannel _micMonoChannel;
+    private sealed record MicMonoCache(MicChannel Channel, float[] Samples);
+    private volatile MicMonoCache? _micMono;
+    private readonly object _micMonoLock = new();
 
     public float[] MicMono(MicChannel ch)
     {
-        if (_micMono == null || _micMonoChannel != ch)
+        var cur = _micMono;
+        if (cur != null && cur.Channel == ch) return cur.Samples;
+        lock (_micMonoLock)
         {
-            _micMono = ChannelSelector.Extract(MicInterleaved, MicChannels, ch);
-            _micMonoChannel = ch;
+            cur = _micMono;
+            if (cur != null && cur.Channel == ch) return cur.Samples;
+            var extracted = ChannelSelector.Extract(MicInterleaved, MicChannels, ch);
+            _micMono = new MicMonoCache(ch, extracted);
+            return extracted;
         }
-        return _micMono;
     }
 
-    private float[]? _backingMono;
-    public float[] BackingMono => _backingMono ??= ChannelSelector.Downmix(BackingStereo, 2);
+    private volatile float[]? _backingMono;
+    private readonly object _backingMonoLock = new();
+    public float[] BackingMono
+    {
+        get
+        {
+            var cur = _backingMono;
+            if (cur != null) return cur;
+            lock (_backingMonoLock)
+            {
+                return _backingMono ??= ChannelSelector.Downmix(BackingStereo, 2);
+            }
+        }
+    }
 
     public static async Task<SessionAudio> LoadAsync(SessionInfo s, CancellationToken ct = default)
     {

@@ -25,7 +25,8 @@ public static class BackingSpaceAnalyzer
         SessionInfo s,
         SessionAudio audio,
         VocalSpaceMode mode,
-        AcousticSpaceProfile? cachedProfile = null)
+        AcousticSpaceProfile? cachedProfile = null,
+        bool bypassDiskCache = false)
     {
         if (mode != VocalSpaceMode.Auto)
             return AcousticSpaceProfile.FromPreset(mode);
@@ -33,18 +34,28 @@ public static class BackingSpaceAnalyzer
         if (cachedProfile != null)
             return cachedProfile.Sanitized();
 
-        var disk = BackingSpaceCache.TryLoad(s);
-        if (disk != null)
-            return disk;
-
-        // Instant Tier A DSP analysis (<0.25s); if backing-inst already exists, automatically inspect isolated original vocals too!
-        float[]? origVocals = null;
-        if (audio.BackingInstStereo is { } inst && inst.Length == audio.BackingStereo.Length)
+        if (!bypassDiskCache)
         {
-            origVocals = new float[inst.Length];
-            for (int i = 0; i < inst.Length; i++) origVocals[i] = audio.BackingStereo[i] - inst[i];
+            var disk = BackingSpaceCache.TryLoad(s);
+            if (disk != null)
+                return disk;
         }
-        return AnalyzeBackingDsp(audio.BackingStereo, audio.MicMono(s.Edit.MicChannel), SessionAudio.Rate, origVocals);
+
+        // Instant Tier A DSP analysis (<0.25s); if backing-inst already exists, slice ONLY the 30s active window
+        // (avoids allocating a 115 MB full-song temporary buffer on 5-minute tracks!).
+        var (startFrame, winFrames) = PickActiveWindow(audio.BackingStereo, SessionAudio.Rate, maxSeconds: 30.0);
+        int sliceLen = winFrames * 2;
+        var backSlice = new float[sliceLen];
+        Array.Copy(audio.BackingStereo, startFrame * 2, backSlice, 0, sliceLen);
+
+        float[]? origVocalsSlice = null;
+        if (audio.BackingInstStereo is { } inst && inst.Length >= startFrame * 2 + sliceLen)
+        {
+            origVocalsSlice = new float[sliceLen];
+            int baseOff = startFrame * 2;
+            for (int i = 0; i < sliceLen; i++) origVocalsSlice[i] = backSlice[i] - inst[baseOff + i];
+        }
+        return AnalyzeBackingDsp(backSlice, audio.MicMono(s.Edit.MicChannel), SessionAudio.Rate, origVocalsSlice);
     }
 
     // ==================== Tier A: Instant Blind DSP Space Analysis ====================
@@ -99,10 +110,10 @@ public static class BackingSpaceAnalyzer
         double rt60High = Math.Clamp(rtHigh > 0.25 ? 0.55 * rtHigh + 0.45 * (rt60Mid * 0.68) : rt60Mid * 0.68, 0.35, 1.85);
 
         double preDelayMs = Math.Clamp(12.0 + spatialIndex * 26.0, 10.0, 42.0);
-        double earlyLevel = Math.Clamp(0.13 + spatialIndex * 0.18, 0.12, 0.34);
-        double wetMix = Math.Clamp(0.13 + spatialIndex * 0.23, 0.12, 0.38);
+        double earlyLevel = Math.Clamp(0.15 + spatialIndex * 0.17, 0.14, 0.34);
+        double wetMix = Math.Clamp(0.15 + spatialIndex * 0.27, 0.14, 0.44);
         double stereoWidth = Math.Clamp(0.55 + (1.0 - Math.Max(0.0, lrCorr)) * 0.52, 0.45, 0.96);
-        double duckDepth = Math.Clamp(0.18 + spatialIndex * 0.24, 0.18, 0.42);
+        double duckDepth = Math.Clamp(0.14 + spatialIndex * 0.18, 0.14, 0.32);
         double compRatio = Math.Clamp(2.3 + spatialIndex * 0.75, 2.2, 3.1);
 
         // 3. Gentle distance / venue tonal contour (strictly bounded ±2.2 dB so user's timbre stays authentic).
@@ -300,11 +311,11 @@ public static class BackingSpaceAnalyzer
 
         // 4. Calibrate WetMix & EarlyLevel from true late-tail energy (subtracting tiny neural dry-pass baseline floor).
         double netLate = Math.Max(0.0, trueLateRatio - (midFit.ZeroLagRatio > 0.04 ? 0.035 : 0.015));
-        double wetMix = Math.Clamp(0.09 + netLate * 1.10, 0.10, 0.44);
+        double wetMix = Math.Clamp(0.11 + netLate * 1.25, 0.12, 0.46);
         double earlyShare = EstimateEarlyShare(rtMid);
-        double earlyLevel = Math.Clamp(0.10 + earlyShare * 0.34 * Math.Min(1.5, wetMix * 3.8), 0.10, 0.38);
-        double spatialNorm = Math.Clamp((rtMid - 0.55) / 1.7 + (wetMix - 0.12) / 0.35, 0.0, 2.0) * 0.5;
-        double duckDepth = Math.Clamp(0.18 + spatialNorm * 0.26, 0.18, 0.44);
+        double earlyLevel = Math.Clamp(0.12 + earlyShare * 0.32 * Math.Min(1.5, wetMix * 3.5), 0.12, 0.38);
+        double spatialNorm = Math.Clamp((rtMid - 0.55) / 1.7 + (wetMix - 0.14) / 0.34, 0.0, 2.0) * 0.5;
+        double duckDepth = Math.Clamp(0.14 + spatialNorm * 0.18, 0.14, 0.32);
         double compRatio = Math.Clamp(2.3 + spatialNorm * 0.80, 2.2, 3.2);
 
         // 5. Gentle vocal-to-venue distance EQ comparing orig_vocals (dry+room) against user's dry mic.

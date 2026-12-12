@@ -14,17 +14,22 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
 {
     private const int Rate = SessionAudio.Rate;
     private const int LatencyMs = 60;
+    private const int CrossfadeSamples = 480; // 10 ms click-free buffer swap
+
+    private readonly record struct SampleSeg(long Start, long End);
 
     private readonly SessionInfo _s;
     private readonly SessionAudio _audio;
     private readonly WasapiOut? _out;
     private long _pos;          // timeline sample being rendered next
+    private long _transportGen; // incremented on Seek/Play/Pause so stale audio callbacks never overwrite transport state
     private volatile bool _playing;
     private long _endSample;
-    private volatile float[]? _polishedStereo;
-    private string? _polishedKey;
-    private int _polishGen;
-    private readonly object _polishLock = new();
+    private readonly VocalPolishCache _polishCache = new();
+    private volatile SampleSeg[] _keptSegs = [];
+    private float[]? _activePolish;
+    private float[]? _prevPolish;
+    private int _fadeRemaining;
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(Rate, 2);
     public bool IsPlaying => _playing;
@@ -35,6 +40,9 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
     {
         _s = s;
         _audio = audio;
+        // Pre-warm mono vocal buffer off the audio thread and precompute kept segments.
+        _ = audio.MicMono(s.Edit.MicChannel);
+        RefreshSegments();
         if (s.Edit.VocalPolish) PreparePolishAsync();
         try
         {
@@ -52,6 +60,16 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         }
     }
 
+    /// <summary>Rebuilds the immutable sample-range array for kept segments (call after Trim/Cut/Undo changes).</summary>
+    public void RefreshSegments()
+    {
+        var segs = EditTimeline.KeptSegments(_s);
+        var arr = new SampleSeg[segs.Count];
+        for (int i = 0; i < segs.Count; i++)
+            arr[i] = new SampleSeg((long)Math.Round(segs[i].Start * Rate), (long)Math.Round(segs[i].End * Rate));
+        _keptSegs = arr;
+    }
+
     /// <summary>Audible position on the timeline (seconds), compensating output latency.</summary>
     public double Position
     {
@@ -62,12 +80,18 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         }
     }
 
-    public void Seek(double seconds) => Interlocked.Exchange(ref _pos, (long)(Math.Max(0, seconds) * Rate));
+    public void Seek(double seconds)
+    {
+        Interlocked.Increment(ref _transportGen);
+        Interlocked.Exchange(ref _pos, (long)(Math.Max(0, seconds) * Rate));
+    }
 
     public void Play(double from, double until)
     {
-        Seek(from);
-        _endSample = (long)(until * Rate);
+        RefreshSegments();
+        Interlocked.Increment(ref _transportGen);
+        Interlocked.Exchange(ref _pos, (long)(Math.Max(0, from) * Rate));
+        Interlocked.Exchange(ref _endSample, (long)(until * Rate));
         _playing = true;
     }
 
@@ -77,7 +101,8 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         // Snap the cursor back to what was actually heard.
         double heard = Position;
         _playing = false;
-        Seek(heard);
+        Interlocked.Increment(ref _transportGen);
+        Interlocked.Exchange(ref _pos, (long)(Math.Max(0, heard) * Rate));
     }
 
     private string CurrentPolishKey()
@@ -89,37 +114,30 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
     }
 
     /// <summary>
-    /// Pre-renders the polished + space-matched stereo vocal off the audio thread so preview matches export
-    /// bit-for-bit with zero seek clicks. Latest generation always wins cleanly during rapid slider drags.
+    /// Pre-renders the polished + space-matched stereo vocal on a single serialized background worker so preview
+    /// matches export bit-for-bit with zero seek clicks, bounded memory (at most 1 render in flight), and zero livelock.
     /// </summary>
     public void PreparePolishAsync(bool force = false)
     {
         string key = CurrentPolishKey();
-        if (!force && _polishedStereo != null && _polishedKey == key) return;
-        int gen = Interlocked.Increment(ref _polishGen);
         var ch = _s.Edit.MicChannel;
         var mode = _s.Edit.SpaceMode;
         double amt = Math.Clamp(_s.Edit.SpaceAmount, 0.0, 1.0);
         var cachedSpace = _audio.BackingSpace;
 
-        _ = Task.Run(() =>
-        {
-            var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, mode, cachedSpace);
-            if (mode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
-                _audio.BackingSpace = profile;
-            if (gen != Volatile.Read(ref _polishGen)) return;
+        _polishCache.RequestRender(key, ch, ct => RenderPolish(ch, mode, amt, cachedSpace, ct), force);
+    }
 
-            var mono = _audio.MicMono(ch);
-            var processed = VocalPolish.ProcessStereo(mono, Rate, profile, amt);
-            if (gen != Volatile.Read(ref _polishGen)) return;
+    private float[] RenderPolish(MicChannel ch, VocalSpaceMode mode, double amt, AcousticSpaceProfile? cachedSpace, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return [];
+        var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, mode, cachedSpace);
+        if (mode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
+            _audio.BackingSpace = profile;
+        if (ct.IsCancellationRequested) return [];
 
-            lock (_polishLock)
-            {
-                if (gen != Volatile.Read(ref _polishGen)) return;
-                _polishedKey = CurrentPolishKey();
-                _polishedStereo = processed;
-            }
-        });
+        var mono = _audio.MicMono(ch);
+        return VocalPolish.ProcessStereo(mono, Rate, profile, amt, ct);
     }
 
     public int Read(Span<float> buffer)
@@ -131,12 +149,22 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
             return count;
         }
 
+        long gen = Volatile.Read(ref _transportGen);
         var e = _s.Edit;
         float vg = (float)Math.Pow(10, e.VocalGainDb / 20);
         float bg = e.BackingMuted ? 0f : (float)Math.Pow(10, e.BackingGainDb / 20);
-        var vocal = _audio.MicMono(e.MicChannel);
-        float[]? polished = e.VocalPolish ? _polishedStereo : null;
-        if (e.VocalPolish && polished == null) PreparePolishAsync();
+        var ch = e.MicChannel;
+        var vocal = _audio.MicMono(ch);
+        var snap = e.VocalPolish ? _polishCache.Current : null;
+        // Only consume polished audio if its channel matches the active mic channel; never play stale channel audio.
+        float[]? targetPolish = (snap != null && snap.Channel == ch) ? snap.Stereo : null;
+        if (!ReferenceEquals(targetPolish, _activePolish))
+        {
+            _prevPolish = _activePolish;
+            _activePolish = targetPolish;
+            _fadeRemaining = CrossfadeSamples;
+        }
+
         var back = _audio.BackingStereo;
         var backInst = _audio.BackingInstStereo;
         var (origBackWd, instBackWd) = BackingVocalBlender.Weights(e.BackingVocalSuppress);
@@ -149,32 +177,32 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         long backInstFrames = backInst != null ? backInst.Length / 2 : 0;
 
         long pos = Interlocked.Read(ref _pos);
+        long endSample = Interlocked.Read(ref _endSample);
         int frames = count / 2;
         bool ended = false;
-        // Kept segments as sample ranges: playback jumps over deleted sections exactly like the export.
-        var segs = EditTimeline.KeptSegments(_s);
+        var segs = _keptSegs;
         int si = 0;
-        while (si < segs.Count && pos >= (long)Math.Round(segs[si].End * Rate)) si++;
-        if (si < segs.Count && pos < (long)Math.Round(segs[si].Start * Rate))
+        while (si < segs.Length && pos >= segs[si].End) si++;
+        if (si < segs.Length && pos < segs[si].Start)
         {
-            pos = (long)Math.Round(segs[si].Start * Rate);
+            pos = segs[si].Start;
             Interlocked.Increment(ref _jumps);
         }
-        long segEnd = si < segs.Count ? (long)Math.Round(segs[si].End * Rate) : 0;
+        long segEnd = si < segs.Length ? segs[si].End : 0;
         for (int i = 0; i < frames; i++)
         {
-            if (si < segs.Count && pos >= segEnd)
+            if (si < segs.Length && pos >= segEnd)
             {
                 si++;
-                if (si < segs.Count)
+                if (si < segs.Length)
                 {
-                    pos = (long)Math.Round(segs[si].Start * Rate);
-                    segEnd = (long)Math.Round(segs[si].End * Rate);
+                    pos = segs[si].Start;
+                    segEnd = segs[si].End;
                     Interlocked.Increment(ref _jumps);
                 }
             }
             long t = pos;
-            if (si >= segs.Count || t >= _endSample)
+            if (si >= segs.Length || t >= endSample)
             {
                 buffer[(i * 2)..].Clear();
                 ended = true;
@@ -183,18 +211,16 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
             pos++;
             float vl = 0, vr = 0, l = 0, r = 0;
             long vi = t - vOff;
-            if (polished != null)
+            SampleVocal(_activePolish, vocal, vi, vg, out vl, out vr);
+            if (_fadeRemaining > 0)
             {
-                if (vi >= 0 && vi * 2 + 1 < polished.Length)
-                {
-                    vl = polished[vi * 2] * vg;
-                    vr = polished[vi * 2 + 1] * vg;
-                }
+                SampleVocal(_prevPolish, vocal, vi, vg, out float pl, out float pr);
+                float alpha = 1f - _fadeRemaining / (float)CrossfadeSamples;
+                vl = pl + (vl - pl) * alpha;
+                vr = pr + (vr - pr) * alpha;
+                if (--_fadeRemaining == 0) _prevPolish = null;
             }
-            else if (vi >= 0 && vi < vocal.Length)
-            {
-                vl = vr = vocal[vi] * vg;
-            }
+
             long bi = t - bOff;
             if (bi >= 0 && bi < backFrames)
             {
@@ -220,13 +246,36 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
             buffer[i * 2] = Math.Clamp(vl + l, -1f, 1f);
             buffer[i * 2 + 1] = Math.Clamp(vr + r, -1f, 1f);
         }
-        Interlocked.Exchange(ref _pos, pos);
-        if (ended)
+        // Only commit position & ended state if no concurrent Seek/Play/Pause superseded this buffer!
+        if (Volatile.Read(ref _transportGen) == gen)
         {
-            _playing = false;
-            Ended?.Invoke();
+            Interlocked.Exchange(ref _pos, pos);
+            if (ended)
+            {
+                _playing = false;
+                Ended?.Invoke();
+            }
         }
         return count;
+    }
+
+    private static void SampleVocal(float[]? polished, float[] dryMono, long vi, float vg, out float vl, out float vr)
+    {
+        if (polished != null)
+        {
+            if (vi >= 0 && vi * 2 + 1 < polished.Length)
+            {
+                vl = polished[vi * 2] * vg;
+                vr = polished[vi * 2 + 1] * vg;
+                return;
+            }
+        }
+        else if (vi >= 0 && vi < dryMono.Length)
+        {
+            vl = vr = dryMono[vi] * vg;
+            return;
+        }
+        vl = vr = 0f;
     }
 
     private long _jumps;
@@ -236,6 +285,7 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
     public void Dispose()
     {
         _playing = false;
+        _polishCache.Dispose();
         try { _out?.Stop(); } catch { }
         _out?.Dispose();
     }

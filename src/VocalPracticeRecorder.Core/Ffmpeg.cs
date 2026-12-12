@@ -137,10 +137,12 @@ public static class Ffmpeg
         psi.StandardOutputEncoding = null;
         using var p = new Process { StartInfo = psi };
         p.Start();
+        using var cancelReg = ct.Register(() => { try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { } });
         var errTask = p.StandardError.ReadToEndAsync(ct);
         using var ms = new MemoryStream();
         await p.StandardOutput.BaseStream.CopyToAsync(ms, ct).ConfigureAwait(false);
         await p.WaitForExitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         var errText = await errTask.ConfigureAwait(false);
         if (p.ExitCode != 0) throw new InvalidOperationException($"解码失败：{file}\n{errText[^Math.Min(800, errText.Length)..]}");
         var bytes = ms.GetBuffer();

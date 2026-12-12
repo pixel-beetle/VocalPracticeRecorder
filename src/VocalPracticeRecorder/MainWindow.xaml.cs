@@ -81,6 +81,10 @@ public partial class MainWindow : Window
     private string? _lastDeviceError;
     private PixelRect? _savedCaptureBounds;
     private bool _expandedForEditor;
+    private int _openGen;
+    private CancellationTokenSource? _openCts;
+    private bool _closingConfirmed;
+    private bool _closingInFlight;
 
     internal RecordingController Controller => _controller;
     private bool IsEditorOpen => _editor != null;
@@ -624,6 +628,7 @@ public partial class MainWindow : Window
         CaptureAreaGrid.Visibility = Visibility.Visible;
         Topmost = _settings.TopmostInCapture;
         UpdateWindowFrameBrush();
+        _controller.SuspendPitch = false;
         SyncQualityAnalysisEnabled();
         if (!_controller.DevicesOpen) OpenDevices();
         UpdateCaptureTooltip();
@@ -900,6 +905,7 @@ public partial class MainWindow : Window
         EditorTopBar.Visibility = Visibility.Visible;
         EditorHostBorder.Visibility = Visibility.Visible;
         OuterFrame.BorderBrush = (Brush)FindResource("ControlStrokeColorDefaultBrush");
+        _controller.SuspendPitch = true;
         _controller.Pitch.QualityAnalysisEnabled = false;
     }
 
@@ -914,28 +920,47 @@ public partial class MainWindow : Window
             MessageBox.Show(this, "这次录音未正常结束，无法编辑，可右键删除。", "录音不完整");
             return;
         }
-        CloseEditor(restoreCapture: false);
+        int gen = ++_openGen;
+        _openCts?.Cancel();
+        _openCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _openCts = cts;
+        var ct = cts.Token;
+
+        CloseEditor(restoreCapture: false, cancelPendingLoad: false);
         EnterEditorChrome();
         var preloaded = _preloaded;
         _preloaded = null;
         if (preloaded == null) SetBusy("加载中…");
         try
         {
-            var audio = preloaded ?? await SessionAudio.LoadAsync(s);
-            if (TakesList.SelectedItem != item) return;
+            var audio = preloaded ?? await SessionAudio.LoadAsync(s, ct);
+            if (gen != _openGen || ct.IsCancellationRequested || TakesList.SelectedItem != item) return;
+            // Ensure no previously attached editor can ever be orphaned on rapid A->B->A selection switches.
+            CloseEditor(restoreCapture: false, cancelPendingLoad: false);
             _editor = new EditorView(s, audio, _settings, item.TakeNumber);
             _editor.SessionChanged += OnEditorSessionChanged;
             EditorHost.Content = _editor;
             SyncEditorHeader(s, item.TakeNumber);
             _editor.Focus();
         }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer selection or return to capture mode.
+        }
         catch (Exception ex)
         {
+            if (gen != _openGen || ct.IsCancellationRequested) return;
             Log.Error("open take", ex);
             MessageBox.Show(this, "无法打开录音：" + ex.Message, "出错了", MessageBoxButton.OK, MessageBoxImage.Error);
             ShowCaptureMode();
         }
-        finally { if (preloaded == null) SetBusy(null); }
+        finally
+        {
+            if (gen == _openGen && preloaded == null) SetBusy(null);
+            if (ReferenceEquals(_openCts, cts)) _openCts = null;
+            cts.Dispose();
+        }
     }
 
     private void SyncEditorHeader(SessionInfo s, int takeNumber)
@@ -993,8 +1018,14 @@ public partial class MainWindow : Window
         _suppressSelection = false;
     }
 
-    private void CloseEditor(bool restoreCapture)
+    private void CloseEditor(bool restoreCapture, bool cancelPendingLoad = true)
     {
+        if (cancelPendingLoad)
+        {
+            _openGen++;
+            _openCts?.Cancel();
+            SetBusy(null);
+        }
         if (_editor != null)
         {
             _editor.SessionChanged -= OnEditorSessionChanged;
@@ -1084,17 +1115,33 @@ public partial class MainWindow : Window
         if (_editor.HandleKey(e)) e.Handled = true;
     }
 
-    private void OnClosing(object? sender, CancelEventArgs e)
+    private async void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (_controller.IsRecording)
+        if (_closingInFlight)
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (_controller.IsRecording && !_closingConfirmed)
         {
             if (MessageBox.Show(this, "正在录制，确定退出？本次录音会被丢弃。", "退出", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
             {
                 e.Cancel = true;
                 return;
             }
+            // Cancel synchronous close, discard asynchronously (avoids UI dispatcher deadlock), then re-close.
+            e.Cancel = true;
+            _closingInFlight = true;
             Native.SetExcludeFromCapture(this, false);
-            _controller.DiscardAsync().GetAwaiter().GetResult();
+            try { await _controller.DiscardAsync(); }
+            catch (Exception ex) { Log.Error("discard-on-close", ex); }
+            finally
+            {
+                _closingInFlight = false;
+                _closingConfirmed = true;
+            }
+            Close();
+            return;
         }
         if (!IsEditorOpen && WindowState == WindowState.Normal)
             _settings.CaptureWindowBounds = Native.GetPhysicalBounds(this);

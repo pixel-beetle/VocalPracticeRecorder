@@ -341,7 +341,7 @@ public static class VocalSeparator
 
     private static InferenceSession CreateSession(string modelPath, bool useDirectMl)
     {
-        var opts = new SessionOptions
+        using var opts = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             EnableMemoryPattern = false,
@@ -358,15 +358,7 @@ public static class VocalSeparator
             opts.IntraOpNumThreads = 0;
         }
 
-        try
-        {
-            return new InferenceSession(modelPath, opts);
-        }
-        catch
-        {
-            opts.Dispose();
-            throw;
-        }
+        return new InferenceSession(modelPath, opts);
     }
 
     /// <summary>

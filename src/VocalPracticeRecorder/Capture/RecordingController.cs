@@ -54,6 +54,8 @@ public sealed class RecordingController : IDisposable
     public float TakeBackingPeak() => _loopback?.TakePeak() ?? 0;
     public WaveFormat? MicFormat => _mic?.WaveFormat;
     public bool DevicesOpen => _mic != null && _loopback != null;
+    /// <summary>When true (e.g. while reviewing in Editor), skips live pitch/harmonic DSP on monitoring taps.</summary>
+    public volatile bool SuspendPitch;
 
     public void OpenDevices(string micId, string outputId)
     {
@@ -62,8 +64,8 @@ public sealed class RecordingController : IDisposable
         var micDev = AudioDevices.Get(micId);
         var outDev = AudioDevices.Get(outputId);
         _mic = new AudioTrackRecorder(micDev, loopback: false,
-            floatTap: (samples, ch) => Pitch.PushInterleaved(samples, ch),
-            silenceTap: frames => Pitch.PushSilence(frames));
+            floatTap: (samples, ch) => { if (!SuspendPitch) Pitch.PushInterleaved(samples, ch); },
+            silenceTap: frames => { if (!SuspendPitch) Pitch.PushSilence(frames); });
         Pitch.Configure(_mic.WaveFormat.SampleRate, _mic.WaveFormat.Channels);
         _loopback = new AudioTrackRecorder(outDev, loopback: true);
 

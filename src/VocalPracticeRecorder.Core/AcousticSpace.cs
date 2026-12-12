@@ -21,6 +21,9 @@ public enum VocalSpaceMode
 /// </summary>
 public sealed record AcousticSpaceProfile
 {
+    public const int CurrentSchemaVersion = 2;
+
+    public int SchemaVersion { get; init; } = CurrentSchemaVersion;
     public string Source { get; init; } = "preset"; // "preset" | "backing-dsp" | "ai-clone"
     public string Label { get; init; } = "棚录";
 
@@ -71,15 +74,15 @@ public sealed record AcousticSpaceProfile
         Rt60LowSec = 0.68,
         Rt60MidSec = 0.74,
         Rt60HighSec = 0.54,
-        EarlyLevel = 0.14,
-        WetMix = 0.13,
-        StereoWidth = 0.62,
+        EarlyLevel = 0.16,
+        WetMix = 0.14,
+        StereoWidth = 0.65,
         LowCutHz = 86.0,
         WarmthDb = 0.0,
         PresenceDb = 0.5,
         AirDb = 1.3,
         CompRatio = 2.4,
-        DuckDepth = 0.18,
+        DuckDepth = 0.14,
     };
 
     public static readonly AcousticSpaceProfile LiveHousePreset = new()
@@ -91,14 +94,14 @@ public sealed record AcousticSpaceProfile
         Rt60MidSec = 1.38,
         Rt60HighSec = 0.96,
         EarlyLevel = 0.24,
-        WetMix = 0.26,
-        StereoWidth = 0.84,
+        WetMix = 0.28,
+        StereoWidth = 0.86,
         LowCutHz = 95.0,
         WarmthDb = -0.5,
         PresenceDb = 0.6,
-        AirDb = -0.6,
+        AirDb = -0.5,
         CompRatio = 2.8,
-        DuckDepth = 0.32,
+        DuckDepth = 0.22,
     };
 
     public static readonly AcousticSpaceProfile ConcertHallPreset = new()
@@ -109,15 +112,15 @@ public sealed record AcousticSpaceProfile
         Rt60LowSec = 2.10,
         Rt60MidSec = 2.15,
         Rt60HighSec = 1.38,
-        EarlyLevel = 0.30,
-        WetMix = 0.36,
+        EarlyLevel = 0.28,
+        WetMix = 0.38,
         StereoWidth = 0.96,
         LowCutHz = 105.0,
         WarmthDb = -0.9,
         PresenceDb = 0.3,
-        AirDb = -1.6,
+        AirDb = -1.5,
         CompRatio = 3.0,
-        DuckDepth = 0.42,
+        DuckDepth = 0.28,
     };
 
     public static AcousticSpaceProfile FromPreset(VocalSpaceMode mode) => mode switch
@@ -171,7 +174,13 @@ public static class BackingSpaceCache
         if (!File.Exists(path)) return null;
         try
         {
-            return JsonSerializer.Deserialize<AcousticSpaceProfile>(File.ReadAllText(path), JsonOptions)?.Sanitized();
+            var raw = File.ReadAllText(path);
+            using var doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("SchemaVersion", out var vProp)
+                || vProp.ValueKind != JsonValueKind.Number
+                || vProp.GetInt32() < AcousticSpaceProfile.CurrentSchemaVersion)
+                return null;
+            return JsonSerializer.Deserialize<AcousticSpaceProfile>(raw, JsonOptions)?.Sanitized();
         }
         catch { return null; }
     }

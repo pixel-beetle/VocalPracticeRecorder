@@ -299,4 +299,164 @@ public class AcousticSpaceTests
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task VocalPolishCache_NeverLivelocksOrSpawnsConcurrentRendersUnder100HzAudioSpam()
+    {
+        // Regression invariant for the 25 GB RAM / 91% CPU / 0%-reverb livelock bug:
+        // Repeatedly polling from a 100 Hz WASAPI Read() callback while a render is in flight must NEVER
+        // restart/cancel the in-flight render or launch concurrent renders, AND rapid slider key changes
+        // must cooperatively cancel stale renders while keeping max concurrency strictly == 1.
+        using var cache = new VocalPolishCache();
+        int active = 0, maxActive = 0, totalStarts = 0;
+
+        float[] SlowRender(string tag, CancellationToken ct)
+        {
+            int cur = Interlocked.Increment(ref active);
+            Interlocked.Increment(ref totalStarts);
+            int prevMax;
+            while (cur > (prevMax = Volatile.Read(ref maxActive)))
+                Interlocked.CompareExchange(ref maxActive, cur, prevMax);
+            try
+            {
+                for (int i = 0; i < 12; i++)
+                {
+                    if (ct.IsCancellationRequested) return [];
+                    Thread.Sleep(10);
+                }
+                return [tag.Length];
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        }
+
+        // Phase 1: Simulate 100 Hz WASAPI Read() calling RequestRender with the SAME key 50 times during a 120ms render.
+        for (int i = 0; i < 50; i++)
+        {
+            if (cache.Buffer == null && !cache.IsBusy)
+                cache.RequestRender("auto:85", MicChannel.Left, ct => SlowRender("auto:85", ct));
+            cache.RequestRender("auto:85", MicChannel.Left, ct => SlowRender("auto:85", ct));
+            await Task.Delay(5);
+        }
+
+        // Wait up to 2s for completion — must NOT livelock!
+        for (int i = 0; i < 100 && cache.Buffer == null; i++) await Task.Delay(20);
+        Assert.NotNull(cache.Buffer);
+        Assert.Equal("auto:85", cache.ReadyKey);
+        Assert.Equal(1, totalStarts); // Executed ONCE, not 50 times!
+        Assert.Equal(1, maxActive);   // Strictly serialized!
+
+        // Phase 2: Simulate rapid slider drag bursting 20 keys while render is in-flight — must coalesce pending keys,
+        // keep max concurrency strictly == 1, and settle on the final key!
+        int startsBeforeBurst = totalStarts;
+        for (int k = 1; k <= 20; k++)
+        {
+            string key = $"slider:{k}";
+            cache.RequestRender(key, MicChannel.Left, ct => SlowRender(key, ct));
+            if (k == 1) await Task.Delay(20); // let slider:1 enter SlowRender before bursting 2..20
+        }
+        for (int i = 0; i < 150 && cache.ReadyKey != "slider:20"; i++) await Task.Delay(20);
+        Assert.Equal("slider:20", cache.ReadyKey);
+        Assert.Equal(1, maxActive);
+        Assert.True(totalStarts - startsBeforeBurst <= 4, $"Expected cooperative coalescing of burst drags, got {totalStarts - startsBeforeBurst} starts");
+
+        // Phase 3: Switching mic channel must immediately clear incompatible channel buffer so wrong channel never plays!
+        cache.RequestRender("right:85", MicChannel.Right, ct => SlowRender("right:85", ct));
+        Assert.Null(cache.Current);
+        for (int i = 0; i < 150 && cache.ReadyKey != "right:85"; i++) await Task.Delay(20);
+        Assert.Equal(MicChannel.Right, cache.Current!.Channel);
+
+        // Phase 4: Render exception must record FailedKey and keep previous/null buffer (NEVER publish empty silence!).
+        cache.RequestRender("boom", MicChannel.Left, _ => throw new InvalidOperationException("simulated dsp error"));
+        for (int i = 0; i < 100 && cache.IsBusy; i++) await Task.Delay(20);
+        Assert.Equal("boom", cache.FailedKey);
+        Assert.Null(cache.Buffer); // cleared because channel switched to Left, and exception did NOT publish []
+
+        // Phase 5: Dispose clears buffer immediately.
+        cache.Dispose();
+        Assert.Null(cache.Buffer);
+    }
+
+    [Fact]
+    public void StereoSpaceEngine_Long20sSweepAcrossRt60s_NeverThrowsIndexOutOfRange()
+    {
+        // P0 regression invariant: exact 48 kHz, 778,800+ sample (20s) sweep across RT60s including 1.40s
+        // that previously triggered float32 readPos=-1e-7f + len == len IndexOutOfRangeException!
+        const int sr = 48000;
+        var longBuf = new float[sr * 20]; // 960,000 samples (> 778,800 overrun point)
+        for (int i = 0; i < 4800; i++) longBuf[i] = 0.25f * MathF.Sin(2 * MathF.PI * 330f * i / sr);
+
+        foreach (double rt in new[] { 0.40, 0.74, 1.25, 1.40, 1.95, 2.55 })
+        {
+            var prof = AcousticSpaceProfile.LiveHousePreset with { Rt60LowSec = rt, Rt60MidSec = rt, Rt60HighSec = rt * 0.75 };
+            var outStereo = VocalPolish.ProcessStereo(longBuf, sr, prof, 0.85);
+            Assert.Equal(longBuf.Length * 2, outStereo.Length);
+            Assert.False(float.IsNaN(outStereo[^1]) || float.IsInfinity(outStereo[^1]));
+        }
+    }
+
+    [Fact]
+    public void StereoSpaceEngine_IrNormalizedWetGain_IsConsistentAcrossRoomSizes()
+    {
+        // P1 regression invariant: holding WetMix=0.30 constant across 0.65s..2.2s rooms must keep
+        // actual wet-to-dry RMS closely calibrated (no -28 dB studio vanish or >3.5 dB RT60 swing!).
+        const int sr = 48000;
+        var rng = new Random(42);
+        var burst = new float[sr * 4];
+        for (int i = 0; i < sr; i++) burst[i] = (float)((rng.NextDouble() * 2 - 1) * 0.20);
+        var dryOnly = VocalPolish.ProcessStereo(burst, sr, AcousticSpaceProfile.StudioPreset, 0.0);
+
+        double MeasureWetDb(double rt60)
+        {
+            var p = AcousticSpaceProfile.LiveHousePreset with
+            {
+                Rt60LowSec = rt60, Rt60MidSec = rt60, Rt60HighSec = rt60 * 0.80,
+                WetMix = 0.30, EarlyLevel = 0.08, DuckDepth = 0.0,
+            };
+            var y = VocalPolish.ProcessStereo(burst, sr, p, 1.0);
+            double dot = 0, dd = 0;
+            for (int i = 0; i < y.Length; i++) { dot += y[i] * (double)dryOnly[i]; dd += dryOnly[i] * (double)dryOnly[i]; }
+            double a = dot / Math.Max(1e-12, dd);
+            double revE = 0, dryE = 0;
+            for (int i = 0; i < y.Length; i++)
+            {
+                double d = a * dryOnly[i];
+                double r = y[i] - d;
+                dryE += d * d;
+                revE += r * r;
+            }
+            return 10.0 * Math.Log10(revE / Math.Max(1e-12, dryE));
+        }
+
+        double dbShort = MeasureWetDb(0.65);
+        double dbMid = MeasureWetDb(1.40);
+        double dbLong = MeasureWetDb(2.20);
+
+        // Target for WetMix=0.30 is roughly -10.5 dB; all three room sizes must sit in [-14, -7] dB and within 3 dB of each other.
+        Assert.InRange(dbShort, -14.5, -7.0);
+        Assert.InRange(dbMid, -14.5, -7.0);
+        Assert.InRange(dbLong, -14.5, -7.0);
+        Assert.True(Math.Max(dbShort, Math.Max(dbMid, dbLong)) - Math.Min(dbShort, Math.Min(dbMid, dbLong)) < 3.0,
+            $"FDN wet return drifted too much across RT60s: 0.65s={dbShort:0.1}dB, 1.40s={dbMid:0.1}dB, 2.20s={dbLong:0.1}dB");
+    }
+
+    [Fact]
+    public void BackingSpaceCache_RejectsStaleUnversionedProfiles()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"vpr-space-ver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var s = new SessionInfo { Id = "ver-1", Folder = dir };
+            // Legacy v1/unversioned JSON without SchemaVersion must be ignored so new calibration takes effect.
+            File.WriteAllText(BackingSpaceCache.CachePath(s), """{"Source":"ai-clone","Label":"厅堂","Rt60MidSec":2.8,"WetMix":0.16}""");
+            Assert.Null(BackingSpaceCache.TryLoad(s));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

@@ -25,19 +25,26 @@ public partial class EditorView : UserControl
     private bool _loading = true;
     private bool _videoPlaying;
     private int _syncCounter;
+    private int _resyncCooldown;
     private long _lastJumps;
     private string? _lastExport;
+    private readonly CancellationTokenSource _shutdownCts = new();
+    private bool _isShutdown;
     private CancellationTokenSource? _exportCts;
     private CancellationTokenSource? _pitchCts;
     private CancellationTokenSource? _inspectCts;
     private CancellationTokenSource? _sepCts;
     private CancellationTokenSource? _spaceCts;
+    private int _autoSpaceBusy;
     private BackingSeparationMeta? _backingSepMeta;
     private string? _snapshotSepMetaOverride;
     private VocalPitchTrack? _pitchTrack;
     private OfflineVoiceInspector? _inspector;
     private MicChannel _inspectorChannel;
     private double _inspectorOffsetMs;
+    private bool _inspectorBuilding;
+    private MicChannel _inspectorBuildChannel;
+    private double _inspectorBuildOffsetMs;
     private bool _qualityOpen;
     private int _qualityTickCounter;
 
@@ -84,7 +91,7 @@ public partial class EditorView : UserControl
         StartPitchAnalysis(s.Edit.MicChannel);
         Timeline.SeekRequested += Seek;
         Timeline.EditStarting += BeginEdit;
-        Timeline.TrimChanged += MarkDirty;
+        Timeline.TrimChanged += () => MarkDirty();
         Timeline.SelectionChanged += UpdateSelectionUi;
         Timeline.RestoreCutRequested += RestoreCut;
 
@@ -92,7 +99,13 @@ public partial class EditorView : UserControl
         _engine.Ended += () => Dispatcher.BeginInvoke(OnEnded);
         if (_engine.OutputError != null) ExportText.Text = "⚠ 无法播放：" + _engine.OutputError;
 
-        Video.MediaOpened += (_, _) => { Video.Pause(); Video.Position = TimeSpan.Zero; };
+        Video.MediaOpened += (_, _) =>
+        {
+            if (_isShutdown) return;
+            Video.Position = TimeSpan.FromSeconds(Math.Clamp(_engine.IsPlaying ? _engine.Position : Timeline.Playhead, 0, _s.Duration));
+            if (_videoPlaying) Video.Play();
+            else Video.Pause();
+        };
         Video.Source = new Uri(s.PathOf(s.Video.File));
         Video.Pause();
 
@@ -175,15 +188,21 @@ public partial class EditorView : UserControl
         if (_qualityOpen && ++_qualityTickCounter % 2 == 0)
             RefreshQualityMirror();
         long jumps = _engine.JumpCount;
+        if (_resyncCooldown > 0) _resyncCooldown--;
         if (_videoPlaying && jumps != _lastJumps)
         {
             _lastJumps = jumps;
             Video.Position = TimeSpan.FromSeconds(pos);
+            _resyncCooldown = 20;
         }
-        else if (_videoPlaying && ++_syncCounter % 15 == 0)
+        else if (_videoPlaying && _resyncCooldown == 0 && ++_syncCounter % 18 == 0)
         {
             double drift = Video.Position.TotalSeconds - pos;
-            if (Math.Abs(drift) > 0.12) Video.Position = TimeSpan.FromSeconds(pos);
+            if (Math.Abs(drift) > 0.22)
+            {
+                Video.Position = TimeSpan.FromSeconds(pos);
+                _resyncCooldown = 36; // >=1.2s hysteresis prevents repeated H.264 GPU seek stutter
+            }
         }
     }
 
@@ -223,14 +242,27 @@ public partial class EditorView : UserControl
         MarkDirty();
     }
 
-    private void MarkDirty()
+    private void MarkDirty(bool timelineChanged = true)
     {
         UpdateTexts();
-        Timeline.Refresh();
-        if (_qualityOpen && (_inspector == null || _inspectorChannel != _s.Edit.MicChannel || Math.Abs(_s.Edit.VocalOffsetMs - _inspectorOffsetMs) > 15.0))
-            StartInspectorAnalysis();
+        if (timelineChanged)
+        {
+            _engine.RefreshSegments();
+            Timeline.Refresh();
+            if (_qualityOpen && NeedsInspectorRebuild())
+                StartInspectorAnalysis();
+        }
         _saveTimer.Stop();
         _saveTimer.Start();
+    }
+
+    private bool NeedsInspectorRebuild()
+    {
+        var ch = _s.Edit.MicChannel;
+        double off = _s.Edit.VocalOffsetMs;
+        if (_inspectorBuilding && _inspectorBuildChannel == ch && Math.Abs(off - _inspectorBuildOffsetMs) <= 15.0)
+            return false;
+        return _inspector == null || _inspectorChannel != ch || Math.Abs(off - _inspectorOffsetMs) > 15.0;
     }
 
     private void SaveNow()
@@ -373,7 +405,7 @@ public partial class EditorView : UserControl
         if (_loading) return;
         _s.Edit.VocalGainDb = VocalGain.Value;
         _s.Edit.BackingGainDb = BackingGain.Value;
-        MarkDirty();
+        MarkDirty(timelineChanged: false);
     }
 
     private void OnMuteChanged(object sender, RoutedEventArgs e)
@@ -527,7 +559,7 @@ public partial class EditorView : UserControl
         _s.Edit.BackingVocalSuppress = Math.Clamp(BackingSuppressSlider.Value / 100.0, 0.0, 1.0);
         BackingSuppressText.Text = $"{Math.Round(BackingSuppressSlider.Value):0}%";
         UpdateBackingSepToggleText();
-        MarkDirty();
+        MarkDirty(timelineChanged: false);
     }
 
     private async Task RunBackingSeparationAsync(VocalSeparationModelId modelId)
@@ -586,11 +618,11 @@ public partial class EditorView : UserControl
             _backingSepMeta = BackingSeparationCache.ReadMeta(_s);
             Log.Info($"backing-sep {_s.Id}: model={spec.Key} provider={res.ExecutionProvider} elapsed={res.Elapsed.TotalSeconds:0.1}s");
 
-            // If space polish is in Auto mode and not yet AI-cloned, sharpen the DSP room estimate using the fresh isolated vocals!
+            // If space polish is in Auto mode and not yet AI-cloned, bypass old disk cache and sharpen the DSP room estimate using the fresh isolated vocals!
             if (_s.Edit.VocalPolish && _s.Edit.SpaceMode == VocalSpaceMode.Auto && _audio.BackingSpace?.Source != "ai-clone")
             {
                 _audio.BackingSpace = null;
-                EnsureAutoSpaceAnalyzedAsync();
+                EnsureAutoSpaceAnalyzedAsync(bypassDiskCache: true);
             }
 
             // First time separation finishes with 0% suppression -> default to 100% so the user immediately hears the result.
@@ -671,27 +703,40 @@ public partial class EditorView : UserControl
                 _engine.PreparePolishAsync();
         }
         RefreshSpaceUi();
-        MarkDirty();
+        MarkDirty(timelineChanged: false);
         Focus();
     }
 
     // ---------- Acoustic Space Matching & Local AI Room Cloning ----------
 
-    private void EnsureAutoSpaceAnalyzedAsync()
+    private void EnsureAutoSpaceAnalyzedAsync(bool bypassDiskCache = false)
     {
-        var ch = _s.Edit.MicChannel;
+        if (_isShutdown) return;
+        if (Interlocked.CompareExchange(ref _autoSpaceBusy, 1, 0) != 0) return;
+        var ct = _shutdownCts.Token;
         _ = Task.Run(() =>
         {
-            var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, VocalSpaceMode.Auto, _audio.BackingSpace);
-            _audio.BackingSpace = profile;
-            BackingSpaceCache.Save(_s, profile);
-            Dispatcher.BeginInvoke(() =>
+            try
             {
-                if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(force: true);
-                RefreshSpaceUi();
-                UpdateTexts();
-            });
-        });
+                if (ct.IsCancellationRequested) return;
+                var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, VocalSpaceMode.Auto, _audio.BackingSpace, bypassDiskCache);
+                if (ct.IsCancellationRequested) return;
+                _audio.BackingSpace = profile;
+                BackingSpaceCache.Save(_s, profile);
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isShutdown || ct.IsCancellationRequested) return;
+                    if (_s.Edit.VocalPolish) _engine.PreparePolishAsync();
+                    RefreshSpaceUi();
+                    UpdateTexts();
+                });
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _autoSpaceBusy, 0);
+            }
+        }, ct);
     }
 
     private void OnSpaceModeChanged(object sender, SelectionChangedEventArgs e)
@@ -707,7 +752,7 @@ public partial class EditorView : UserControl
                 _engine.PreparePolishAsync();
         }
         RefreshSpaceUi();
-        MarkDirty();
+        MarkDirty(timelineChanged: false);
     }
 
     private void OnSpaceAmountChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -720,7 +765,7 @@ public partial class EditorView : UserControl
             _spaceRenderTimer.Stop();
             _spaceRenderTimer.Start();
         }
-        MarkDirty();
+        MarkDirty(timelineChanged: false);
     }
 
     private void RefreshSpaceUi()
@@ -925,7 +970,7 @@ public partial class EditorView : UserControl
         }
         if (open)
         {
-            if (!skipRebuild && (_inspector == null || _inspectorChannel != _s.Edit.MicChannel || Math.Abs(_s.Edit.VocalOffsetMs - _inspectorOffsetMs) > 15.0))
+            if (!skipRebuild && NeedsInspectorRebuild())
                 StartInspectorAnalysis();
             else
                 RefreshQualityMirror();
@@ -933,11 +978,13 @@ public partial class EditorView : UserControl
         else
         {
             _inspectCts?.Cancel();
+            _inspectorBuilding = false;
         }
     }
 
     private void StartInspectorAnalysis()
     {
+        if (_isShutdown) return;
         _inspectCts?.Cancel();
         _inspectCts?.Dispose();
         _inspectCts = new CancellationTokenSource();
@@ -945,16 +992,20 @@ public partial class EditorView : UserControl
         var ch = _s.Edit.MicChannel;
         double offsetMs = _s.Edit.VocalOffsetMs;
         var pitchTrack = _pitchTrack;
+        _inspectorBuilding = true;
+        _inspectorBuildChannel = ch;
+        _inspectorBuildOffsetMs = offsetMs;
         EditorQualityMirror.SetOfflineBusy("去串音中…");
         _ = Task.Run(() =>
         {
             try
             {
                 var insp = OfflineVoiceInspector.Build(_s, _audio, ch, pitchTrack, ct);
-                if (ct.IsCancellationRequested) return;
+                if (ct.IsCancellationRequested || _isShutdown) return;
                 Dispatcher.BeginInvoke(() =>
                 {
-                    if (ct.IsCancellationRequested || !_qualityOpen || _s.Edit.MicChannel != ch) return;
+                    if (ct.IsCancellationRequested || _isShutdown || !_qualityOpen || _s.Edit.MicChannel != ch) return;
+                    _inspectorBuilding = false;
                     _inspector = insp;
                     _inspectorChannel = ch;
                     _inspectorOffsetMs = offsetMs;
@@ -965,7 +1016,12 @@ public partial class EditorView : UserControl
             catch (Exception ex)
             {
                 Log.Error("offline-voice-inspect", ex);
-                Dispatcher.BeginInvoke(() => EditorQualityMirror.SetOfflineBusy(null));
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isShutdown) return;
+                    _inspectorBuilding = false;
+                    EditorQualityMirror.SetOfflineBusy(null);
+                });
             }
         }, ct);
     }
@@ -1144,12 +1200,15 @@ public partial class EditorView : UserControl
                 double amt = Math.Clamp(_s.Edit.SpaceAmount, 0, 1);
                 await Task.Run(() =>
                 {
+                    ct.ThrowIfCancellationRequested();
                     var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, mode, _audio.BackingSpace);
                     if (mode == VocalSpaceMode.Auto && _audio.BackingSpace == null) _audio.BackingSpace = profile;
-                    if (kind == ExportKind.DryVocal)
-                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessMono(mono, SessionAudio.Rate, profile, amt), SessionAudio.Rate, 1);
-                    else
-                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessStereo(mono, SessionAudio.Rate, profile, amt), SessionAudio.Rate, 2);
+                    ct.ThrowIfCancellationRequested();
+                    var rendered = kind == ExportKind.DryVocal
+                        ? VocalPolish.ProcessMono(mono, SessionAudio.Rate, profile, amt, ct)
+                        : VocalPolish.ProcessStereo(mono, SessionAudio.Rate, profile, amt, ct);
+                    ct.ThrowIfCancellationRequested();
+                    VocalPolish.WriteWavFloat32(tempPolishWav, rendered, SessionAudio.Rate, kind == ExportKind.DryVocal ? 1 : 2);
                 }, ct);
             }
 
@@ -1283,6 +1342,8 @@ public partial class EditorView : UserControl
 
     public void Shutdown()
     {
+        _isShutdown = true;
+        _shutdownCts.Cancel();
         _uiTimer.Stop();
         _spaceRenderTimer.Stop();
         if (_saveTimer.IsEnabled) SaveNow();
@@ -1295,5 +1356,6 @@ public partial class EditorView : UserControl
         Video.Stop();
         Video.Close();
         Video.Source = null;
+        _shutdownCts.Dispose();
     }
 }
