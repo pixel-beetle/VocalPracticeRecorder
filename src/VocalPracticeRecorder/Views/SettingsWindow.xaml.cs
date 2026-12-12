@@ -19,6 +19,7 @@ public partial class SettingsWindow : Window
     private bool _loading = true;
     private bool _syncingColors;
     private bool _busy;
+    private CancellationTokenSource? _modelDlCts;
     private TaskCompletionSource<MoveChoice>? _confirmTcs;
 
     /// <summary>True if the recordings location changed (library must be reloaded).</summary>
@@ -38,9 +39,12 @@ public partial class SettingsWindow : Window
         FpsBox.SelectedIndex = Math.Max(0, Array.IndexOf(FpsValues, settings.Fps));
         CrfBox.ItemsSource = Crfs.Select(c => c.Label).ToList();
         CrfBox.SelectedIndex = Math.Max(0, Array.FindIndex(Crfs, c => c.Crf == settings.Export.VideoCrf));
+        SepModelBox.ItemsSource = VocalModelCatalog.All.Select(m => m.DisplayName).ToList();
+        SepModelBox.SelectedIndex = Math.Max(0, Array.FindIndex(VocalModelCatalog.All, m => m.Id == settings.SeparationModel));
         BuildColorPickers();
         _loading = false;
         Refresh();
+        RefreshModelStatus();
         Closing += (_, e) =>
         {
             if (_busy) { e.Cancel = true; return; }
@@ -49,7 +53,9 @@ public partial class SettingsWindow : Window
                 // Esc while the inline confirmation is open dismisses the confirmation, not the whole dialog.
                 ResolveConfirm(MoveChoice.Cancel);
                 e.Cancel = true;
+                return;
             }
+            _modelDlCts?.Cancel();
         };
     }
 
@@ -287,6 +293,133 @@ public partial class SettingsWindow : Window
     }
 
     private void OnClose(object sender, RoutedEventArgs e) => Close();
+
+    // ---------------- AI Backing Vocal Separation Model ----------------
+
+    private VocalSeparationModelId SelectedSepModel =>
+        SepModelBox.SelectedIndex >= 0 && SepModelBox.SelectedIndex < VocalModelCatalog.All.Length
+            ? VocalModelCatalog.All[SepModelBox.SelectedIndex].Id
+            : VocalSeparationModelId.MelRoformer;
+
+    private void OnSepModelChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.SeparationModel = SelectedSepModel;
+        _settings.Save();
+        RefreshModelStatus();
+    }
+
+    private void RefreshModelStatus()
+    {
+        var id = SelectedSepModel;
+        var spec = VocalModelCatalog.Get(id);
+        bool downloading = _modelDlCts != null;
+        bool installed = VocalModelStore.IsInstalled(id);
+        string accel = VocalSeparator.IsDirectMlAvailable()
+            ? (spec.PreferGpu ? "GPU DirectML 加速可用" : "CPU 高速推理")
+            : "CPU 模式";
+
+        SepModelBox.IsEnabled = !downloading;
+        ModelImportButton.IsEnabled = !downloading;
+        ModelDeleteButton.Visibility = !downloading && installed ? Visibility.Visible : Visibility.Collapsed;
+        ModelDownloadBar.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
+
+        if (downloading)
+        {
+            ModelActionButton.Content = "取消";
+            ModelActionButton.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (installed)
+        {
+            long bytes = VocalModelStore.GetInstalledBytes(id);
+            ModelActionButton.Visibility = Visibility.Collapsed;
+            ModelStatusText.Text = $"✓ 已就绪（{FormatSize(bytes)}）· {accel}";
+            ModelStatusText.ToolTip = VocalModelStore.GetModelPath(id);
+        }
+        else
+        {
+            ModelActionButton.Content = "下载";
+            ModelActionButton.Visibility = Visibility.Visible;
+            ModelStatusText.Text = $"未下载（约 {spec.SizeLabel}，首次点击消原唱自动下载）· {accel}";
+            ModelStatusText.ToolTip = VocalModelStore.DefaultModelsDir;
+        }
+    }
+
+    private async void OnModelAction(object sender, RoutedEventArgs e)
+    {
+        if (_modelDlCts != null)
+        {
+            _modelDlCts.Cancel();
+            return;
+        }
+
+        var id = SelectedSepModel;
+        var spec = VocalModelCatalog.Get(id);
+        _modelDlCts = new CancellationTokenSource();
+        var ct = _modelDlCts.Token;
+        ModelDownloadBar.Value = 0;
+        ModelStatusText.Text = $"准备下载 {spec.ShortLabel}…";
+        RefreshModelStatus();
+        try
+        {
+            var prog = new Progress<ModelDownloadProgress>(p =>
+            {
+                ModelDownloadBar.Value = p.Fraction;
+                double done = p.BytesReceived / (1024.0 * 1024.0);
+                double total = Math.Max(done, p.TotalBytes / (1024.0 * 1024.0));
+                ModelStatusText.Text = $"下载 {spec.ShortLabel}（{p.SourceLabel}）{done:0.0} / {total:0.0} MB…";
+            });
+            await VocalModelStore.EnsureDownloadedAsync(id, prog, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Info($"settings model download cancelled: {spec.Key}");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("settings model download", ex);
+            MessageBox.Show(this, ex.Message, "下载失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _modelDlCts?.Dispose();
+            _modelDlCts = null;
+            RefreshModelStatus();
+        }
+    }
+
+    private void OnModelImport(object sender, RoutedEventArgs e)
+    {
+        if (_modelDlCts != null) return;
+        var id = SelectedSepModel;
+        var spec = VocalModelCatalog.Get(id);
+        var dlg = new OpenFileDialog
+        {
+            Title = $"导入 {spec.ShortLabel} 模型文件（{spec.FileName}）",
+            Filter = "ONNX 模型 (*.onnx)|*.onnx|所有文件 (*.*)|*.*",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            VocalModelStore.ImportLocalFile(id, dlg.FileName);
+            RefreshModelStatus();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("settings model import", ex);
+            MessageBox.Show(this, ex.Message, "导入失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnModelDelete(object sender, RoutedEventArgs e)
+    {
+        if (_modelDlCts != null) return;
+        var id = SelectedSepModel;
+        VocalModelStore.DeleteModel(id);
+        RefreshModelStatus();
+    }
 
     // ---------------- Appearance Colors ----------------
 

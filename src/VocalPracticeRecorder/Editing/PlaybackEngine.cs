@@ -111,9 +111,15 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         float[]? polished = e.VocalPolish && _polishedChannel == e.MicChannel ? _polishedStereo : null;
         if (e.VocalPolish && polished == null) PreparePolishAsync(e.MicChannel);
         var back = _audio.BackingStereo;
+        var backInst = _audio.BackingInstStereo;
+        var (origBackWd, instBackWd) = BackingVocalBlender.Weights(e.BackingVocalSuppress);
+        float origBackW = (float)origBackWd;
+        float instBackW = (float)instBackWd;
+        bool blendInst = backInst != null && instBackW > 0f;
         long vOff = (long)Math.Round(_s.VocalPlacement * Rate);
         long bOff = (long)Math.Round(_s.BackingPlacement * Rate);
         long backFrames = back.Length / 2;
+        long backInstFrames = backInst != null ? backInst.Length / 2 : 0;
 
         long pos = Interlocked.Read(ref _pos);
         int frames = count / 2;
@@ -165,8 +171,24 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
             long bi = t - bOff;
             if (bi >= 0 && bi < backFrames)
             {
-                l = back[bi * 2] * bg;
-                r = back[bi * 2 + 1] * bg;
+                if (blendInst && bi < backInstFrames)
+                {
+                    if (origBackW <= 0f)
+                    {
+                        l = backInst![bi * 2] * bg;
+                        r = backInst[bi * 2 + 1] * bg;
+                    }
+                    else
+                    {
+                        l = (back[bi * 2] * origBackW + backInst![bi * 2] * instBackW) * bg;
+                        r = (back[bi * 2 + 1] * origBackW + backInst[bi * 2 + 1] * instBackW) * bg;
+                    }
+                }
+                else
+                {
+                    l = back[bi * 2] * bg;
+                    r = back[bi * 2 + 1] * bg;
+                }
             }
             buffer[i * 2] = Math.Clamp(vl + l, -1f, 1f);
             buffer[i * 2 + 1] = Math.Clamp(vr + r, -1f, 1f);

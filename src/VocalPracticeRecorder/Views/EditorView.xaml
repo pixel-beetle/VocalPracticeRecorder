@@ -71,40 +71,45 @@
             <DockPanel Margin="0,8,0,0" LastChildFill="False">
                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="人声" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold"
-                               Foreground="{DynamicResource VocalBrush}" Margin="0,0,8,0" />
-                    <Slider x:Name="VocalGain" Width="104" MinWidth="84" Minimum="-24" Maximum="18" TickFrequency="1"
+                               Foreground="{DynamicResource VocalBrush}" Margin="0,0,6,0" />
+                    <Slider x:Name="VocalGain" Width="88" MinWidth="80" Minimum="-24" Maximum="18" TickFrequency="1"
                             IsSnapToTickEnabled="True" VerticalAlignment="Center" Foreground="{DynamicResource VocalBrush}"
                             ValueChanged="OnGainChanged" Thumb.DragStarted="OnSliderDragStarted" />
-                    <TextBlock x:Name="VocalGainText" Width="38" VerticalAlignment="Center" TextAlignment="Right"
+                    <TextBlock x:Name="VocalGainText" Width="34" VerticalAlignment="Center" TextAlignment="Right"
                                FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
 
-                    <Rectangle Width="1" Height="14" Fill="{StaticResource BorderSubtleBrush}" Margin="12,0" />
+                    <Rectangle Width="1" Height="14" Fill="{StaticResource BorderSubtleBrush}" Margin="8,0" />
 
                     <TextBlock Text="伴奏" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold"
-                               Foreground="{DynamicResource BackingBrush}" Margin="0,0,8,0" />
-                    <Slider x:Name="BackingGain" Width="104" MinWidth="84" Minimum="-30" Maximum="12" TickFrequency="1"
+                               Foreground="{DynamicResource BackingBrush}" Margin="0,0,6,0" />
+                    <Slider x:Name="BackingGain" Width="88" MinWidth="80" Minimum="-30" Maximum="12" TickFrequency="1"
                             IsSnapToTickEnabled="True" VerticalAlignment="Center" Foreground="{DynamicResource BackingBrush}"
                             ValueChanged="OnGainChanged" Thumb.DragStarted="OnSliderDragStarted" />
-                    <TextBlock x:Name="BackingGainText" Width="38" VerticalAlignment="Center" TextAlignment="Right"
+                    <TextBlock x:Name="BackingGainText" Width="34" VerticalAlignment="Center" TextAlignment="Right"
                                FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" />
-                    <ToggleButton x:Name="BackingMute" Style="{StaticResource TopToggleButton}" Width="28" Height="26"
+                    <ToggleButton x:Name="BackingMute" Style="{StaticResource TopToggleButton}" Width="26" Height="28"
                                   Margin="4,0,0,0" Click="OnMuteChanged" ToolTip="静音伴奏">
                         <Path x:Name="BackingMuteGlyph"
                               Data="M2,6 H5 L9,2.5 V13.5 L5,10 H2 Z M11.2,5.3 A3.5,3.5 0 0 1 11.2,10.7"
                               Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ToggleButton}}"
                               StrokeThickness="1.3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Width="15" Height="16" />
                     </ToggleButton>
+                    <ToggleButton x:Name="BackingSepToggle" Style="{StaticResource SubtlePillToggle}" Padding="8,0"
+                                  Margin="4,0,0,0" Click="OnToggleBackingSep"
+                                  ToolTip="AI 削弱/消除伴奏中的原唱（0%–100% 实时调节，试听与导出一致）">
+                        <TextBlock x:Name="BackingSepToggleText" Text="消原唱" FontSize="11.5" VerticalAlignment="Center" />
+                    </ToggleButton>
                 </StackPanel>
 
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel x:Name="MixRightTools" DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="SuggestButton" Style="{StaticResource GhostToolButton}" Click="OnTrySuggestion"
-                            Margin="0,0,6,0" Visibility="Collapsed"
+                            Padding="8,0" Margin="0,0,4,0" Visibility="Collapsed"
                             ToolTip="检测到的候选延迟，点一下试听，不对按 Ctrl+Z 撤销" />
                     <ToggleButton x:Name="PitchOverlayToggle" Style="{StaticResource SubtlePillToggle}" Click="OnTogglePitchOverlay"
-                                  Margin="0,0,6,0" Content="音高" ToolTip="在人声波形上叠加音高曲线" />
+                                  Padding="8,0" Margin="0,0,4,0" Content="音高" ToolTip="在人声波形上叠加音高曲线" />
                     <ToggleButton x:Name="QualityMirrorToggle" Style="{StaticResource SubtlePillToggle}" Click="OnToggleQualityMirror"
-                                  Margin="0,0,6,0" Content="音质" ToolTip="展开/收起离线声学镜（自动剥离外放伴奏串音 · 语图 · 个人参照系）" />
-                    <ToggleButton x:Name="TuneToggle" Style="{StaticResource SubtlePillToggle}" Click="OnToggleTune"
+                                  Padding="8,0" Margin="0,0,4,0" Content="音质" ToolTip="展开/收起离线声学镜（自动剥离外放伴奏串音 · 语图 · 个人参照系）" />
+                    <ToggleButton x:Name="TuneToggle" Style="{StaticResource SubtlePillToggle}" Padding="8,0" Click="OnToggleTune"
                                   ToolTip="人声对齐、轻润色与输入通道（键盘 ← → ±10ms，Shift ±50ms）">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <TextBlock x:Name="TuneSummaryText" Text="人声设置" FontSize="12" VerticalAlignment="Center" />
@@ -149,6 +154,61 @@
                         </ComboBox>
                     </StackPanel>
                 </DockPanel>
+            </Border>
+
+            <!-- Tier 2c: Collapsible AI Backing Vocal Suppression Drawer (hidden by default) -->
+            <Border x:Name="BackingSepDrawer" Visibility="Collapsed" Margin="0,6,0,0" Padding="10,7" CornerRadius="6"
+                    Background="{StaticResource SurfaceElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
+                <Grid>
+                    <!-- State 1: First-time model download consent -->
+                    <DockPanel x:Name="BackingSepSetupPanel" Visibility="Collapsed">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                            <Button x:Name="SepDownloadRunButton" Content="下载并分离" Style="{StaticResource PrimaryButton}"
+                                    Height="28" Padding="12,0" FontSize="12" Click="OnSepDownloadAndRun" />
+                            <Button x:Name="SepSwitchLightButton" Content="用轻量版 13 MB" Style="{StaticResource GhostToolButton}"
+                                    Margin="6,0,0,0" Click="OnSepSwitchToScnet"
+                                    ToolTip="切换为 SCNet 轻量版（13 MB，无独显笔记本也能快速运行）" />
+                            <Button Content="取消" Style="{StaticResource GhostToolButton}" Margin="6,0,0,0" Click="OnSepDismissSetup" />
+                        </StackPanel>
+                        <TextBlock x:Name="BackingSepSetupText" VerticalAlignment="Center" FontSize="12"
+                                   Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+
+                    <!-- State 2: Downloading model or running AI separation -->
+                    <DockPanel x:Name="BackingSepBusyPanel" Visibility="Collapsed">
+                        <Button DockPanel.Dock="Right" Content="取消" Style="{StaticResource GhostToolButton}"
+                                Margin="10,0,0,0" Click="OnSepCancel" />
+                        <Grid VerticalAlignment="Center">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock x:Name="BackingSepBusyText" Grid.Row="0" FontSize="12"
+                                       Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                            <ProgressBar x:Name="BackingSepProgress" Grid.Row="1" Height="4" Margin="0,5,0,0" Minimum="0" Maximum="1" />
+                        </Grid>
+                    </DockPanel>
+
+                    <!-- State 3: Separated instrumental ready (0%..100% live zero-latency suppression slider) -->
+                    <DockPanel x:Name="BackingSepReadyPanel" Visibility="Collapsed" LastChildFill="False">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="原唱削弱" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource BackingBrush}" Margin="0,0,10,0" />
+                            <Slider x:Name="BackingSuppressSlider" Width="180" Minimum="0" Maximum="100" TickFrequency="1"
+                                    IsSnapToTickEnabled="True" VerticalAlignment="Center" Foreground="{DynamicResource BackingBrush}"
+                                    ValueChanged="OnBackingSuppressChanged" Thumb.DragStarted="OnSliderDragStarted"
+                                    ToolTip="0% = 原伴奏 · 70–85% = 轻导唱 · 100% = 纯乐器伴奏" />
+                            <TextBlock x:Name="BackingSuppressText" Width="40" VerticalAlignment="Center" TextAlignment="Right"
+                                       FontFamily="Consolas" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" Text="0%" />
+                        </StackPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock x:Name="BackingSepMetaText" VerticalAlignment="Center" FontSize="11.5"
+                                       Foreground="{StaticResource SubtleTextBrush}" Margin="0,0,8,0" />
+                            <Button x:Name="SepRerunButton" Content="重新分离" Style="{StaticResource GhostToolButton}"
+                                    Click="OnSepRerun" ToolTip="使用当前设置里的 AI 模型重新分离伴奏原唱" />
+                        </StackPanel>
+                    </DockPanel>
+                </Grid>
             </Border>
 
             <!-- Tier 3: Clean Export Action Bar -->

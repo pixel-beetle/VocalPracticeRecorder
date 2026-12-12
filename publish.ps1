@@ -35,8 +35,8 @@ if ($Version) {
 & dotnet @dotnetArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（退出码 $LASTEXITCODE）" }
 
-# 清理可能残留的调试符号文件
-Get-ChildItem -Path $publishDir -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
+# 清理可能残留的调试符号与静态导入库文件
+Get-ChildItem -Path $publishDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.pdb', '.lib' } | Remove-Item -Force
 
 $rawExe = Join-Path $publishDir "VocalPracticeRecorder.exe"
 $finalExe = Join-Path $publishDir "练唱录制.exe"

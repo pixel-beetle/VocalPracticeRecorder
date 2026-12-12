@@ -31,6 +31,7 @@ public sealed class AppSettings
     public string BackingColorHex { get; set; } = ThemeManager.DefaultBackingHex;
     public int Fps { get; set; } = 20;
     public int MaxHeight { get; set; } = 720;
+    public VocalSeparationModelId SeparationModel { get; set; } = VocalSeparationModelId.MelRoformer;
     public ExportKind LastExportKind { get; set; } = ExportKind.MixVideo;
     public ExportSettings Export { get; set; } = new();
     /// <summary>Last manual vocal offset per "mic|output" device pair, used when auto alignment is impossible (headphones).</summary>

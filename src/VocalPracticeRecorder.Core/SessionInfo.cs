@@ -51,6 +51,8 @@ public sealed class EditState
     public double VocalGainDb { get; set; }
     public double BackingGainDb { get; set; } = -3;
     public bool BackingMuted { get; set; }
+    /// <summary>AI backing vocal suppression amount in [0, 1] (0 = original backing, 1 = pure instrumental).</summary>
+    public double BackingVocalSuppress { get; set; }
     /// <summary>Optional light vocal polish (HPF + gentle compression + subtle natural reverb); off by default.</summary>
     public bool VocalPolish { get; set; }
     public MicChannel MicChannel { get; set; } = MicChannel.Left;

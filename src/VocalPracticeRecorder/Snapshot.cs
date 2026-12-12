@@ -451,8 +451,31 @@ internal static class Snapshot
                 Crop(fullExpanded, rootEl, tl, Path.Combine(outDir, "16-timeline-pitch-2x.png"));
                 Crop(fullExpanded, rootEl, controls, Path.Combine(outDir, "11b-mix-tune-open-2x.png"));
 
-                // State 4b: Phase B Editor Offline Acoustic Mirror (bleed-cancelled spectrogram + Mel diff + 2D reference map).
+                // Also inspect AI Backing Vocal Suppression drawer states (setup prompt & ready 0..100% slider) at 2x magnification.
                 ed.SetTuneDrawerOpen(false);
+                ed.SetBackingSepSetupForSnapshot();
+                await Task.Delay(150);
+                Crop(RenderTrueAlpha(rootEl, 2), rootEl, controls, Path.Combine(outDir, "11c-mix-backing-sep-setup-2x.png"));
+
+                ed.SetBackingSepReadyForSnapshot(85, "Mel-RoFormer · GPU (DirectML)");
+                await Task.Delay(150);
+                var sepReadyFull = RenderTrueAlpha(rootEl, 2);
+                // Invariant: BackingSepToggle must not collide with MixRightTools AND TuneToggle must never clip past ControlsPanel right edge!
+                var sepToggleEl = (FrameworkElement)ed.FindName("BackingSepToggle");
+                var rightToolsEl = (FrameworkElement)ed.FindName("MixRightTools");
+                var tuneToggleEl = (FrameworkElement)ed.FindName("TuneToggle");
+                var sepRect = sepToggleEl.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, sepToggleEl.ActualWidth, sepToggleEl.ActualHeight));
+                var rightRect = rightToolsEl.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, rightToolsEl.ActualWidth, rightToolsEl.ActualHeight));
+                var tuneRect = tuneToggleEl.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, tuneToggleEl.ActualWidth, tuneToggleEl.ActualHeight));
+                var ctrlRect = controls.TransformToAncestor(rootEl).TransformBounds(new Rect(0, 0, controls.ActualWidth, controls.ActualHeight));
+                if (sepRect.Right + 6 > rightRect.Left)
+                    throw new InvalidOperationException($"BackingSepToggle collides with MixRightTools: sepRight={sepRect.Right:0.0} vs rightLeft={rightRect.Left:0.0}");
+                if (tuneRect.Right > ctrlRect.Right + 0.5)
+                    throw new InvalidOperationException($"TuneToggle clipped past right edge: tuneRight={tuneRect.Right:0.0} vs ctrlRight={ctrlRect.Right:0.0}");
+                Crop(sepReadyFull, rootEl, controls, Path.Combine(outDir, "11d-mix-backing-sep-ready-2x.png"));
+                ed.SetBackingSepDrawerOpen(false);
+
+                // State 4b: Phase B Editor Offline Acoustic Mirror (bleed-cancelled spectrogram + Mel diff + 2D reference map).
                 var capMirror = (VoiceQualityControl)win.FindName("VoiceQualityMirror");
                 var edMirror = (VoiceQualityControl)ed.FindName("EditorQualityMirror");
                 var edQualityBorder = (FrameworkElement)ed.FindName("EditorQualityBorder");

@@ -12,6 +12,16 @@ public sealed class SessionAudio
     public required int MicChannels { get; init; }
     /// <summary>Backing track, interleaved stereo.</summary>
     public required float[] BackingStereo { get; init; }
+    private volatile float[]? _backingInstStereo;
+    /// <summary>
+    /// Optional AI-separated pure instrumental track (interleaved stereo, sample-aligned to <see cref="BackingStereo"/>).
+    /// Populated on load when <c>backing-inst.flac</c> is cached or immediately after user runs separation.
+    /// </summary>
+    public float[]? BackingInstStereo
+    {
+        get => _backingInstStereo;
+        set => _backingInstStereo = value;
+    }
 
     private float[]? _micMono;
     private MicChannel _micMonoChannel;
@@ -34,8 +44,23 @@ public sealed class SessionAudio
         int micCh = Math.Clamp(s.Mic.Channels, 1, 2);
         var micTask = Ffmpeg.DecodeAudioAsync(s.PathOf(s.Mic.File), Rate, micCh, ct);
         var backTask = Ffmpeg.DecodeAudioAsync(s.PathOf(s.Backing.File), Rate, 2, ct);
-        await Task.WhenAll(micTask, backTask).ConfigureAwait(false);
-        return new SessionAudio { MicInterleaved = micTask.Result, MicChannels = micCh, BackingStereo = backTask.Result };
+        var instTask = BackingSeparationCache.LoadAsync(s, 0, ct);
+        await Task.WhenAll(new Task[] { micTask, backTask, instTask }).ConfigureAwait(false);
+        var backing = backTask.Result;
+        var inst = instTask.Result;
+        if (inst != null && inst.Length != backing.Length)
+        {
+            var aligned = new float[backing.Length];
+            Array.Copy(inst, aligned, Math.Min(inst.Length, backing.Length));
+            inst = aligned;
+        }
+        return new SessionAudio
+        {
+            MicInterleaved = micTask.Result,
+            MicChannels = micCh,
+            BackingStereo = backing,
+            BackingInstStereo = inst,
+        };
     }
 
     /// <summary>Copies a mono track into a timeline-aligned buffer (zero padded / cropped).</summary>

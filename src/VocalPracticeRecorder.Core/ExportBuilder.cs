@@ -81,7 +81,8 @@ public static class ExportBuilder
     /// <summary>
     /// Returns the full FFmpeg argument list (without the executable).
     /// Optionally accepts a pre-processed vocal WAV (<paramref name="polishedVocalPath"/>) when VocalPolish is enabled,
-    /// and a raw BGRA pitch-strip pipe spec (<paramref name="pitchStrip"/>) stacked directly below the video via vstack.
+    /// a raw BGRA pitch-strip pipe spec (<paramref name="pitchStrip"/>) stacked directly below the video via vstack,
+    /// and a cached pure-instrumental path (<paramref name="backingInstPath"/>) blended linearly by <see cref="EditState.BackingVocalSuppress"/>.
     /// </summary>
     public static List<string> BuildArgs(
         SessionInfo s,
@@ -89,7 +90,8 @@ public static class ExportBuilder
         string outputPath,
         ExportSettings? settings = null,
         string? polishedVocalPath = null,
-        PitchStripSpec? pitchStrip = null)
+        PitchStripSpec? pitchStrip = null,
+        string? backingInstPath = null)
     {
         settings ??= new ExportSettings();
         var e = s.Edit;
@@ -112,11 +114,28 @@ public static class ExportBuilder
         args.AddRange(["-i", usePolishedFile ? polishedVocalPath! : s.PathOf(s.Mic.File)]);
         int micIdx = idx++;
         bool useBacking = kind != ExportKind.DryVocal && !e.BackingMuted;
+        var (origBackW, instBackW) = BackingVocalBlender.Weights(e.BackingVocalSuppress);
+        bool hasInst = useBacking && !string.IsNullOrEmpty(backingInstPath) && instBackW > 0;
         int backIdx = -1;
+        int backInstIdx = -1;
         if (useBacking)
         {
-            args.AddRange(["-i", s.PathOf(s.Backing.File)]);
-            backIdx = idx++;
+            if (hasInst && origBackW <= 0)
+            {
+                // 100% vocal suppression: read the cached pure instrumental directly.
+                args.AddRange(["-i", backingInstPath!]);
+                backIdx = idx++;
+            }
+            else
+            {
+                args.AddRange(["-i", s.PathOf(s.Backing.File)]);
+                backIdx = idx++;
+                if (hasInst)
+                {
+                    args.AddRange(["-i", backingInstPath!]);
+                    backInstIdx = idx++;
+                }
+            }
         }
         int pitchIdx = -1;
         if (hasPitchPipe)
@@ -140,7 +159,19 @@ public static class ExportBuilder
             : MicPan(e.MicChannel, s.Mic.Channels, layout);
         fg.Add($"[{micIdx}:a]{micPrep},aresample=48000,{Volume(e.VocalGainDb)},asplit={n}{Labels("vi")}");
         if (useBacking)
-            fg.Add($"[{backIdx}:a]aformat=channel_layouts=stereo,aresample=48000,{Volume(e.BackingGainDb)},asplit={n}{Labels("bi")}");
+        {
+            if (backInstIdx >= 0)
+            {
+                // Exact phase-coherent linear blend: (1 - alpha) * original + alpha * instrumental.
+                fg.Add($"[{backIdx}:a]aformat=channel_layouts=stereo,aresample=48000,volume={F(origBackW)}[bo_mix]");
+                fg.Add($"[{backInstIdx}:a]aformat=channel_layouts=stereo,aresample=48000,volume={F(instBackW)}[bi_mix]");
+                fg.Add($"[bo_mix][bi_mix]amix=inputs=2:duration=first:normalize=0,{Volume(e.BackingGainDb)},asplit={n}{Labels("bi")}");
+            }
+            else
+            {
+                fg.Add($"[{backIdx}:a]aformat=channel_layouts=stereo,aresample=48000,{Volume(e.BackingGainDb)},asplit={n}{Labels("bi")}");
+            }
+        }
         if (videoIdx >= 0)
             fg.Add($"[{videoIdx}:v]split={n}{Labels("xi")}");
 

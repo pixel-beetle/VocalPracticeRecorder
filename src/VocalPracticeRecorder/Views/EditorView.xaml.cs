@@ -29,6 +29,9 @@ public partial class EditorView : UserControl
     private CancellationTokenSource? _exportCts;
     private CancellationTokenSource? _pitchCts;
     private CancellationTokenSource? _inspectCts;
+    private CancellationTokenSource? _sepCts;
+    private BackingSeparationMeta? _backingSepMeta;
+    private string? _snapshotSepMetaOverride;
     private VocalPitchTrack? _pitchTrack;
     private OfflineVoiceInspector? _inspector;
     private MicChannel _inspectorChannel;
@@ -54,6 +57,8 @@ public partial class EditorView : UserControl
         VocalGain.Value = s.Edit.VocalGainDb;
         BackingGain.Value = s.Edit.BackingGainDb;
         BackingMute.IsChecked = s.Edit.BackingMuted;
+        BackingSuppressSlider.Value = Math.Round(Math.Clamp(s.Edit.BackingVocalSuppress, 0, 1) * 100);
+        _backingSepMeta = BackingSeparationCache.ReadMeta(s);
         PolishToggle.IsChecked = s.Edit.VocalPolish;
         PitchOverlayToggle.IsChecked = settings.EditorPitchOverlay;
         Timeline.ShowPitchOverlay = settings.EditorPitchOverlay;
@@ -193,6 +198,7 @@ public partial class EditorView : UserControl
         VocalGain.Value = _s.Edit.VocalGainDb;
         BackingGain.Value = _s.Edit.BackingGainDb;
         BackingMute.IsChecked = _s.Edit.BackingMuted;
+        BackingSuppressSlider.Value = Math.Round(Math.Clamp(_s.Edit.BackingVocalSuppress, 0, 1) * 100);
         PolishToggle.IsChecked = _s.Edit.VocalPolish;
         if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(_s.Edit.MicChannel);
         _loading = false;
@@ -360,6 +366,261 @@ public partial class EditorView : UserControl
         BeginEdit();
         _s.Edit.BackingMuted = BackingMute.IsChecked == true;
         MarkDirty();
+    }
+
+    // ---------- AI Backing Vocal Suppression ----------
+
+    private void OnToggleBackingSep(object sender, RoutedEventArgs e)
+    {
+        bool wantOpen = BackingSepToggle.IsChecked == true;
+        if (!wantOpen)
+        {
+            SetBackingSepDrawerOpen(false);
+            Focus();
+            return;
+        }
+
+        if (_sepCts != null || _audio.BackingInstStereo != null)
+        {
+            SetBackingSepDrawerOpen(true);
+            Focus();
+            return;
+        }
+
+        var modelId = _settings.SeparationModel;
+        if (VocalModelStore.IsInstalled(modelId))
+        {
+            _ = RunBackingSeparationAsync(modelId);
+        }
+        else
+        {
+            ShowBackingSepSetup(modelId);
+        }
+        Focus();
+    }
+
+    internal void SetBackingSepDrawerOpen(bool open)
+    {
+        BackingSepToggle.IsChecked = open;
+        BackingSepDrawer.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (open) RefreshBackingSepPanel();
+        UpdateBackingSepToggleText();
+    }
+
+    private void ShowBackingSepSetup(VocalSeparationModelId modelId)
+    {
+        var spec = VocalModelCatalog.Get(modelId);
+        BackingSepSetupText.Text = $"首次需下载 {spec.ShortLabel} 模型（{spec.SizeLabel}，仅下载一次）";
+        SepSwitchLightButton.Visibility = modelId == VocalSeparationModelId.MelRoformer ? Visibility.Visible : Visibility.Collapsed;
+        BackingSepSetupPanel.Visibility = Visibility.Visible;
+        BackingSepBusyPanel.Visibility = Visibility.Collapsed;
+        BackingSepReadyPanel.Visibility = Visibility.Collapsed;
+        BackingSepToggle.IsChecked = true;
+        BackingSepDrawer.Visibility = Visibility.Visible;
+        UpdateBackingSepToggleText();
+    }
+
+    private void RefreshBackingSepPanel()
+    {
+        if (_sepCts != null)
+        {
+            BackingSepSetupPanel.Visibility = Visibility.Collapsed;
+            BackingSepBusyPanel.Visibility = Visibility.Visible;
+            BackingSepReadyPanel.Visibility = Visibility.Collapsed;
+        }
+        else if (_audio.BackingInstStereo != null || _snapshotSepMetaOverride != null)
+        {
+            BackingSepSetupPanel.Visibility = Visibility.Collapsed;
+            BackingSepBusyPanel.Visibility = Visibility.Collapsed;
+            BackingSepReadyPanel.Visibility = Visibility.Visible;
+            int pct = (int)Math.Round(Math.Clamp(_s.Edit.BackingVocalSuppress, 0, 1) * 100);
+            BackingSuppressText.Text = $"{pct}%";
+            if (_snapshotSepMetaOverride != null)
+            {
+                BackingSepMetaText.Text = _snapshotSepMetaOverride;
+            }
+            else if (_backingSepMeta != null)
+            {
+                var spec = VocalModelCatalog.TryParseKey(_backingSepMeta.ModelKey);
+                string modelLabel = spec?.ShortLabel ?? _backingSepMeta.ModelKey;
+                string prov = string.IsNullOrEmpty(_backingSepMeta.ExecutionProvider) ? "" : $" · {_backingSepMeta.ExecutionProvider}";
+                BackingSepMetaText.Text = $"{modelLabel}{prov}";
+            }
+            else
+            {
+                BackingSepMetaText.Text = "已分离";
+            }
+        }
+        else
+        {
+            ShowBackingSepSetup(_settings.SeparationModel);
+        }
+    }
+
+    private void UpdateBackingSepToggleText()
+    {
+        if (_sepCts != null)
+        {
+            BackingSepToggleText.Text = "消原唱…";
+            return;
+        }
+        bool hasInst = _audio.BackingInstStereo != null || _snapshotSepMetaOverride != null;
+        int pct = (int)Math.Round(Math.Clamp(_s.Edit.BackingVocalSuppress, 0, 1) * 100);
+        BackingSepToggleText.Text = hasInst && pct > 0 ? $"消原唱 {pct}%" : "消原唱";
+    }
+
+    private void OnSepDownloadAndRun(object sender, RoutedEventArgs e)
+    {
+        _ = RunBackingSeparationAsync(_settings.SeparationModel);
+        Focus();
+    }
+
+    private void OnSepSwitchToScnet(object sender, RoutedEventArgs e)
+    {
+        _settings.SeparationModel = VocalSeparationModelId.Scnet;
+        _settings.Save();
+        _ = RunBackingSeparationAsync(VocalSeparationModelId.Scnet);
+        Focus();
+    }
+
+    private void OnSepDismissSetup(object sender, RoutedEventArgs e)
+    {
+        SetBackingSepDrawerOpen(false);
+        Focus();
+    }
+
+    private void OnSepCancel(object sender, RoutedEventArgs e)
+    {
+        _sepCts?.Cancel();
+        Focus();
+    }
+
+    private void OnSepRerun(object sender, RoutedEventArgs e)
+    {
+        var modelId = _settings.SeparationModel;
+        if (VocalModelStore.IsInstalled(modelId))
+            _ = RunBackingSeparationAsync(modelId);
+        else
+            ShowBackingSepSetup(modelId);
+        Focus();
+    }
+
+    private void OnBackingSuppressChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loading) return;
+        _s.Edit.BackingVocalSuppress = Math.Clamp(BackingSuppressSlider.Value / 100.0, 0.0, 1.0);
+        BackingSuppressText.Text = $"{Math.Round(BackingSuppressSlider.Value):0}%";
+        UpdateBackingSepToggleText();
+        MarkDirty();
+    }
+
+    private async Task RunBackingSeparationAsync(VocalSeparationModelId modelId)
+    {
+        if (_sepCts != null) return;
+        var spec = VocalModelCatalog.Get(modelId);
+        _sepCts = new CancellationTokenSource();
+        var ct = _sepCts.Token;
+
+        BackingSepSetupPanel.Visibility = Visibility.Collapsed;
+        BackingSepReadyPanel.Visibility = Visibility.Collapsed;
+        BackingSepBusyPanel.Visibility = Visibility.Visible;
+        BackingSepProgress.IsIndeterminate = false;
+        BackingSepProgress.Value = 0;
+        BackingSepBusyText.Text = $"准备 {spec.ShortLabel}…";
+        BackingSepToggle.IsChecked = true;
+        BackingSepDrawer.Visibility = Visibility.Visible;
+        UpdateBackingSepToggleText();
+
+        try
+        {
+            string modelPath;
+            if (!VocalModelStore.IsInstalled(modelId))
+            {
+                var dlProgress = new Progress<ModelDownloadProgress>(p =>
+                {
+                    BackingSepProgress.Value = p.Fraction;
+                    double doneMb = p.BytesReceived / (1024.0 * 1024.0);
+                    double totalMb = Math.Max(doneMb, p.TotalBytes / (1024.0 * 1024.0));
+                    BackingSepBusyText.Text = $"下载 {spec.ShortLabel} ({p.SourceLabel}) {doneMb:0.0} / {totalMb:0.0} MB…";
+                });
+                modelPath = await VocalModelStore.EnsureDownloadedAsync(modelId, dlProgress, ct);
+            }
+            else
+            {
+                modelPath = VocalModelStore.GetModelPath(modelId);
+            }
+
+            BackingSepProgress.Value = 0;
+            BackingSepBusyText.Text = $"加载 {spec.ShortLabel} 模型…";
+            var sepProgress = new Progress<SeparationProgress>(p =>
+            {
+                BackingSepProgress.Value = Math.Clamp(p.Fraction, 0, 1);
+                string prov = string.IsNullOrEmpty(p.Provider) ? "" : $" · {p.Provider}";
+                BackingSepBusyText.Text = $"{p.Stage}{prov}";
+            });
+
+            var res = await VocalSeparator.SeparateAsync(_audio.BackingStereo, SessionAudio.Rate, spec, modelPath, sepProgress, ct);
+            ct.ThrowIfCancellationRequested();
+
+            BackingSepBusyText.Text = "保存伴奏缓存…";
+            BackingSepProgress.Value = 0.98;
+            await BackingSeparationCache.SaveAsync(_s, res.InstrumentalStereo, SessionAudio.Rate, spec, res.ExecutionProvider, ct);
+
+            _audio.BackingInstStereo = res.InstrumentalStereo;
+            _backingSepMeta = BackingSeparationCache.ReadMeta(_s);
+            Log.Info($"backing-sep {_s.Id}: model={spec.Key} provider={res.ExecutionProvider} elapsed={res.Elapsed.TotalSeconds:0.1}s");
+
+            // First time separation finishes with 0% suppression -> default to 100% so the user immediately hears the result.
+            if (!BackingVocalBlender.IsActive(_s.Edit.BackingVocalSuppress))
+            {
+                BeginEdit();
+                _loading = true;
+                _s.Edit.BackingVocalSuppress = 1.0;
+                BackingSuppressSlider.Value = 100;
+                _loading = false;
+                MarkDirty();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Info($"backing-sep {_s.Id}: cancelled");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("backing-sep", ex);
+            MessageBox.Show(Window.GetWindow(this), ex.Message, "消原唱失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _sepCts.Dispose();
+            _sepCts = null;
+            if (_audio.BackingInstStereo != null)
+            {
+                RefreshBackingSepPanel();
+            }
+            else
+            {
+                BackingSepDrawer.Visibility = Visibility.Collapsed;
+                BackingSepToggle.IsChecked = false;
+            }
+            UpdateBackingSepToggleText();
+        }
+    }
+
+    internal void SetBackingSepReadyForSnapshot(double suppressPercent = 85, string meta = "Mel-RoFormer · GPU (DirectML)")
+    {
+        _snapshotSepMetaOverride = meta;
+        _loading = true;
+        _s.Edit.BackingVocalSuppress = Math.Clamp(suppressPercent / 100.0, 0, 1);
+        BackingSuppressSlider.Value = suppressPercent;
+        _loading = false;
+        SetBackingSepDrawerOpen(true);
+    }
+
+    internal void SetBackingSepSetupForSnapshot()
+    {
+        _snapshotSepMetaOverride = null;
+        ShowBackingSepSetup(VocalSeparationModelId.MelRoformer);
     }
 
     private void OnChannelChanged(object sender, SelectionChangedEventArgs e)
@@ -580,6 +841,12 @@ public partial class EditorView : UserControl
         BackingMute.Foreground = e.BackingMuted
             ? (System.Windows.Media.Brush)FindResource("RecordBrush")
             : (System.Windows.Media.Brush)FindResource("TextFillColorPrimaryBrush");
+        BackingSepToggle.IsEnabled = !e.BackingMuted;
+        BackingSepToggle.Opacity = e.BackingMuted ? 0.35 : 1.0;
+        BackingSuppressSlider.IsEnabled = !e.BackingMuted;
+        UpdateBackingSepToggleText();
+        if (BackingSepDrawer.Visibility == Visibility.Visible && BackingSepReadyPanel.Visibility == Visibility.Visible)
+            BackingSuppressText.Text = $"{Math.Round(Math.Clamp(e.BackingVocalSuppress, 0, 1) * 100):0}%";
 
         double len = EditTimeline.OutputDuration(_s);
         var parts = new List<string> { $"/ {Library.FormatDuration(len)}" };
@@ -675,7 +942,8 @@ public partial class EditorView : UserControl
             }
 
             ExportText.Text = "导出中…";
-            var args = ExportBuilder.BuildArgs(_s, kind, path, _settings.Export, tempPolishWav, stripSpec);
+            string? backingInstPath = BackingSeparationCache.HasValidCache(_s) ? BackingSeparationCache.AudioPath(_s) : null;
+            var args = ExportBuilder.BuildArgs(_s, kind, path, _settings.Export, tempPolishWav, stripSpec, backingInstPath);
             Log.Info("export: " + string.Join(" ", args));
             Func<Stream, CancellationToken, Task>? feedStdin = stripRenderer == null
                 ? null
@@ -788,6 +1056,7 @@ public partial class EditorView : UserControl
         _exportCts?.Cancel();
         _pitchCts?.Cancel();
         _inspectCts?.Cancel();
+        _sepCts?.Cancel();
         _engine.Dispose();
         Video.Stop();
         Video.Close();

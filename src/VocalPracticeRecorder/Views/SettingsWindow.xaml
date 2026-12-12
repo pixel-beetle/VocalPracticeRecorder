@@ -34,6 +34,28 @@
                     <ComboBox x:Name="CrfBox" Width="190" Height="30" Padding="10,0,26,0" VerticalContentAlignment="Center" Margin="8,0,0,0" SelectionChanged="OnQualityChanged" ToolTip="导出视频画质" />
                 </StackPanel>
 
+                <!-- AI Backing Vocal Separation Model -->
+                <TextBlock Text="伴奏消原唱 (AI)" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
+                <Border Background="{StaticResource SurfaceElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                        BorderThickness="1" CornerRadius="6" Padding="12,10">
+                    <StackPanel>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                                <Button x:Name="ModelActionButton" Content="下载" Style="{StaticResource GhostToolButton}" Height="30" Click="OnModelAction" />
+                                <Button x:Name="ModelImportButton" Content="导入…" Style="{StaticResource GhostToolButton}" Height="30" Margin="6,0,0,0"
+                                        Click="OnModelImport" ToolTip="从本地导入已下载的 .onnx 模型文件" />
+                                <Button x:Name="ModelDeleteButton" Content="删除" Style="{StaticResource GhostToolButton}" Height="30" Margin="6,0,0,0"
+                                        Click="OnModelDelete" Visibility="Collapsed" ToolTip="删除本地模型缓存以释放磁盘空间" />
+                            </StackPanel>
+                            <ComboBox x:Name="SepModelBox" Height="30" Padding="10,0,26,0" VerticalContentAlignment="Center"
+                                      SelectionChanged="OnSepModelChanged" ToolTip="选择用于削弱/消除伴奏原唱的本地 AI 模型" />
+                        </DockPanel>
+                        <ProgressBar x:Name="ModelDownloadBar" Height="4" Margin="0,8,0,0" Minimum="0" Maximum="1" Visibility="Collapsed" />
+                        <TextBlock x:Name="ModelStatusText" Margin="0,6,0,0" Foreground="{StaticResource SubtleTextBrush}"
+                                   FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                </Border>
+
                 <!-- Appearance: Accent + Vocal/Backing track colors -->
                 <DockPanel Margin="0,14,0,6" LastChildFill="False">
                     <TextBlock DockPanel.Dock="Left" Text="外观" Style="{StaticResource SectionTitle}" Margin="0" VerticalAlignment="Center" />

@@ -26,3 +26,20 @@ Release packages bundle or depend on the following third-party open-source compo
 
 5. QRCoder (https://github.com/codebude/QRCoder)
    - License: MIT License
+
+6. Microsoft ONNX Runtime & DirectML (https://github.com/microsoft/onnxruntime)
+   - License: MIT License
+
+Optional AI Vocal Separation Models (downloaded on demand, never bundled):
+
+7. Mel-Band RoFormer (vocals)
+   - Architecture: Wang, Lu, Won, Chen, Song (arXiv:2310.01809)
+   - Weights: Kimberley Jensen (https://huggingface.co/KimberleyJSN/melbandroformer)
+   - ONNX export: audiojs (https://huggingface.co/audiojs/mel-roformer)
+   - License: MIT License
+
+8. SCNet (Sparse Compression Network for Music Source Separation)
+   - Authors: Weinan Tong et al. (ICASSP 2024, https://github.com/starrytong/SCNet)
+   - Checkpoint: Music-Source-Separation-Training (https://github.com/ZFTurbo/Music-Source-Separation-Training)
+   - ONNX export: audiojs (https://huggingface.co/audiojs/scnet)
+   - License: MIT License
