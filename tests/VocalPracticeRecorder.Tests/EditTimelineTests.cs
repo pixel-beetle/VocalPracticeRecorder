@@ -71,7 +71,8 @@ public class EditTimelineTests
     [Fact]
     public void Split_creates_second_take_sharing_media()
     {
-        var dir = Path.Combine(Path.GetTempPath(), "vpr-split-" + Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(Path.GetTempPath(), "vpr-split-root-" + Guid.NewGuid().ToString("N"));
+        var dir = Path.Combine(root, "20261124_010000");
         Directory.CreateDirectory(dir);
         try
         {
@@ -94,12 +95,12 @@ public class EditTimelineTests
             Assert.Equal(28 - 2, EditTimeline.OutputDuration(s), 6);
             Assert.Equal(30 - 1, EditTimeline.OutputDuration(b), 6);
             s.Save(); b.Save();
-            var loaded = Library.LoadAll(Path.GetDirectoryName(dir)!).Where(x => x.Folder == dir).ToList();
+            var loaded = Library.LoadAll(root).Where(x => x.Folder == dir).ToList();
             Assert.Equal(2, loaded.Count);
             Assert.Equal(2, Library.Group(loaded)[0].Takes.Count);
             Assert.Throws<InvalidOperationException>(() => s.SplitAt(29.8)); // too close to the end
         }
-        finally { Directory.Delete(dir, true); }
+        finally { Directory.Delete(root, true); }
     }
 }
 

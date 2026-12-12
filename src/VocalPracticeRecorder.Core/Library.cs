@@ -44,7 +44,11 @@ public static class Library
         if (!Directory.Exists(recordingsRoot)) return list;
         foreach (var dir in Directory.EnumerateDirectories(recordingsRoot))
         {
-            foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(dir, "*.json"); }
+            catch (DirectoryNotFoundException) { continue; }
+            catch (UnauthorizedAccessException) { continue; }
+            foreach (var file in files)
             {
                 var name = Path.GetFileName(file);
                 if (!SessionInfo.IsTakeFile(name)) continue;
