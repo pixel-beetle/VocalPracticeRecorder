@@ -475,6 +475,15 @@ internal static class Snapshot
                 Crop(sepReadyFull, rootEl, controls, Path.Combine(outDir, "11d-mix-backing-sep-ready-2x.png"));
                 ed.SetBackingSepDrawerOpen(false);
 
+                // Inspect Acoustic Space Matching sub-row inside TuneDrawer (AI-cloned concert hall space + 85% blend) at 2x.
+                ed.SetSpacePolishForSnapshot(AcousticSpaceProfile.ConcertHallPreset with { Source = "ai-clone", Rt60MidSec = 1.92, WetMix = 0.34 }, 85);
+                await Task.Delay(150);
+                var spaceModeBox = (FrameworkElement)ed.FindName("SpaceModeBox");
+                if (spaceModeBox.ActualWidth < 112)
+                    throw new InvalidOperationException($"SpaceModeBox too narrow for '自动匹配': {spaceModeBox.ActualWidth:0}px");
+                Crop(RenderTrueAlpha(rootEl, 2), rootEl, controls, Path.Combine(outDir, "11e-mix-space-polish-2x.png"));
+                ed.SetTuneDrawerOpen(false);
+
                 // State 4b: Phase B Editor Offline Acoustic Mirror (bleed-cancelled spectrogram + Mel diff + 2D reference map).
                 var capMirror = (VoiceQualityControl)win.FindName("VoiceQualityMirror");
                 var edMirror = (VoiceQualityControl)ed.FindName("EditorQualityMirror");

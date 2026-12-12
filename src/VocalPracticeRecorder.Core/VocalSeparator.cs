@@ -578,4 +578,242 @@ public static class VocalSeparator
 
         return (outL, outR, provider);
     }
+
+    /// <summary>
+    /// Runs the mono BS-RoFormer <c>dereverb-room</c> ONNX model on each stereo channel independently,
+    /// splitting a vocal track into <c>DryStereo</c> (anechoic direct voice) and <c>RoomStereo</c>
+    /// (<c>input - dry</c>, early reflections + reverberation tail).
+    /// </summary>
+    public static Task<DereverbResult> DereverbStereoAsync(
+        float[] vocalsStereo,
+        int sampleRate,
+        string modelPath,
+        IProgress<SeparationProgress>? progress = null,
+        CancellationToken ct = default,
+        bool? forceCpu = null)
+    {
+        return Task.Run(() => DereverbStereoCore(vocalsStereo, sampleRate, modelPath, progress, ct, forceCpu), ct);
+    }
+
+    private static DereverbResult DereverbStereoCore(
+        float[] vocalsStereo,
+        int sampleRate,
+        string modelPath,
+        IProgress<SeparationProgress>? progress,
+        CancellationToken ct,
+        bool? forceCpu)
+    {
+        var sw = Stopwatch.StartNew();
+        var spec = VocalModelCatalog.DereverbRoom;
+        if (!File.Exists(modelPath)) throw new FileNotFoundException("找不到去混响模型文件。", modelPath);
+
+        int origFrames = vocalsStereo.Length / 2;
+        if (origFrames == 0)
+            return new DereverbResult([], [], "None", TimeSpan.Zero);
+
+        var origL = new float[origFrames];
+        var origR = new float[origFrames];
+        for (int i = 0; i < origFrames; i++)
+        {
+            origL[i] = vocalsStereo[i * 2];
+            origR[i] = vocalsStereo[i * 2 + 1];
+        }
+        ct.ThrowIfCancellationRequested();
+
+        float[] procL = sampleRate == spec.SampleRate ? origL : ComplexStft.ZeroPhaseResample(origL, sampleRate, spec.SampleRate);
+        float[] procR = sampleRate == spec.SampleRate ? origR : ComplexStft.ZeroPhaseResample(origR, sampleRate, spec.SampleRate);
+        ct.ThrowIfCancellationRequested();
+
+        bool tryGpu = forceCpu.HasValue ? !forceCpu.Value : spec.PreferGpu;
+        (float[] dryL44, float[] dryR44, string provider) = RunMonoDereverbWithFallback(procL, procR, spec, modelPath, tryGpu, progress, ct);
+
+        float[] dryL = sampleRate == spec.SampleRate ? dryL44 : ComplexStft.ZeroPhaseResample(dryL44, spec.SampleRate, sampleRate, exactLength: origFrames);
+        float[] dryR = sampleRate == spec.SampleRate ? dryR44 : ComplexStft.ZeroPhaseResample(dryR44, spec.SampleRate, sampleRate, exactLength: origFrames);
+
+        var dryStereo = new float[origFrames * 2];
+        var roomStereo = new float[origFrames * 2];
+        for (int i = 0; i < origFrames; i++)
+        {
+            dryStereo[i * 2] = dryL[i];
+            dryStereo[i * 2 + 1] = dryR[i];
+            roomStereo[i * 2] = origL[i] - dryL[i];
+            roomStereo[i * 2 + 1] = origR[i] - dryR[i];
+        }
+
+        sw.Stop();
+        progress?.Report(new SeparationProgress("提取空间指纹完成", 1.0, 1, 1, provider));
+        return new DereverbResult(dryStereo, roomStereo, provider, sw.Elapsed);
+    }
+
+    private static (float[] DryL, float[] DryR, string Provider) RunMonoDereverbWithFallback(
+        float[] procL,
+        float[] procR,
+        VocalSeparationModelSpec spec,
+        string modelPath,
+        bool tryGpu,
+        IProgress<SeparationProgress>? progress,
+        CancellationToken ct)
+    {
+        if (tryGpu)
+        {
+            try
+            {
+                using var session = CreateSession(modelPath, useDirectMl: true);
+                return RunMonoComplexChannels(session, procL, procR, spec, "GPU (DirectML)", progress, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                progress?.Report(new SeparationProgress("切换 CPU 模式…", 0.05, 0, 1, "CPU"));
+            }
+        }
+
+        using var cpuSession = CreateSession(modelPath, useDirectMl: false);
+        return RunMonoComplexChannels(cpuSession, procL, procR, spec, "CPU", progress, ct);
+    }
+
+    /// <summary>Runs a mono complex-spectrogram model (<c>[1, 2, F, T] -> [1, 2, F, T]</c>) on L and R channels independently.</summary>
+    private static (float[] OutL, float[] OutR, string Provider) RunMonoComplexChannels(
+        InferenceSession session,
+        float[] inputL,
+        float[] inputR,
+        VocalSeparationModelSpec spec,
+        string provider,
+        IProgress<SeparationProgress>? progress,
+        CancellationToken ct)
+    {
+        int n = spec.FftSize;
+        int hop = spec.HopSize;
+        int bins = (n >> 1) + 1;
+        double[] win = spec.UseHannWindow ? ComplexStft.PeriodicHann(n) : ComplexStft.OnesWindow(n);
+
+        string inputName = session.InputMetadata.Keys.FirstOrDefault() ?? "mix_spec";
+        string outputName = session.OutputMetadata.Keys.FirstOrDefault() ?? "stems_spec";
+        var inMeta = session.InputMetadata[inputName];
+        int T = inMeta.Dimensions.Length >= 4 && inMeta.Dimensions[3] > 0 ? inMeta.Dimensions[3] : spec.Frames;
+
+        int N = inputL.Length;
+        int L = spec.SegmentSamples;
+        int step = Math.Max(1, (int)Math.Floor(L * spec.StepRatio));
+        int border = L - step;
+        bool wide = border > 0 && N > 2 * border;
+
+        float[] PadTrack(float[] src)
+        {
+            if (!wide) return src;
+            var x = new float[N + 2 * border];
+            for (int i = 0; i < x.Length; i++) x[i] = src[ComplexStft.ReflectIndex(i - border, N)];
+            return x;
+        }
+
+        float[][] tracks = [PadTrack(inputL), PadTrack(inputR)];
+        int totalLen = tracks[0].Length;
+        int fade = (int)Math.Floor(L * spec.FadeRatio);
+        var starts = new List<int>();
+        for (int s = 0; ; s += step)
+        {
+            starts.Add(s);
+            if (s + L >= totalLen) break;
+        }
+
+        int totalSteps = starts.Count * 2;
+        int doneSteps = 0;
+        int stftInputLen = Math.Max(L, (T - 1) * hop);
+        var padded = new double[stftInputLen];
+        var specInput = new float[2 * bins * T];
+        var istftRe = new double[T * bins];
+        var istftIm = new double[T * bins];
+        var winEnv = ComplexStft.WindowEnvelope(T, n, hop, win);
+        int planeSize = bins * T;
+
+        float[][] results = new float[2][];
+        for (int ch = 0; ch < 2; ch++)
+        {
+            var x = tracks[ch];
+            var acc = new double[totalLen];
+            var wsum = new double[totalLen];
+
+            for (int k = 0; k < starts.Count; k++)
+            {
+                ct.ThrowIfCancellationRequested();
+                progress?.Report(new SeparationProgress(
+                    $"分析现场空间 ({doneSteps + 1}/{totalSteps})…",
+                    0.05 + 0.90 * doneSteps / totalSteps,
+                    doneSteps + 1,
+                    totalSteps,
+                    provider));
+
+                int start = starts[k];
+                int len = Math.Min(L, totalLen - start);
+                bool reflectTail = len > L / 2;
+
+                Array.Clear(padded, 0, stftInputLen);
+                for (int i = 0; i < L; i++)
+                {
+                    if (i < len) padded[i] = x[start + i];
+                    else if (reflectTail) padded[i] = x[start + ComplexStft.ReflectIndex(i, len)];
+                }
+
+                var stft = ComplexStft.Stft(padded, n, hop, win, center: true);
+                for (int f = 0; f < bins; f++)
+                {
+                    int rowOut = f * T;
+                    for (int t = 0, src = f; t < T; t++, src += bins)
+                    {
+                        specInput[rowOut + t] = (float)stft.Re[src];
+                        specInput[planeSize + rowOut + t] = (float)stft.Im[src];
+                    }
+                }
+
+                var inputTensor = new DenseTensor<float>(specInput, [1, 2, bins, T]);
+                using var outputs = session.Run([NamedOnnxValue.CreateFromTensor(inputName, inputTensor)]);
+                var outTensor = outputs.First(o => o.Name == outputName).AsTensor<float>();
+                var outSpan = outTensor is DenseTensor<float> dt
+                    ? dt.Buffer.Span
+                    : outTensor.ToArray().AsSpan();
+
+                for (int f = 0; f < bins; f++)
+                {
+                    int rowIn = f * T;
+                    for (int t = 0, dst = f; t < T; t++, dst += bins)
+                    {
+                        istftRe[dst] = outSpan[rowIn + t];
+                        istftIm[dst] = outSpan[planeSize + rowIn + t];
+                    }
+                }
+
+                var segDry = ComplexStft.Istft(istftRe, istftIm, T, n, hop, win, winEnv, center: true, length: L);
+                for (int i = 0; i < len; i++)
+                {
+                    double w = 1.0;
+                    if (k > 0 && fade > 1 && i < fade) w = i / (double)(fade - 1);
+                    if (k < starts.Count - 1 && fade > 1 && i >= L - fade) w = Math.Min(w, (L - 1 - i) / (double)(fade - 1));
+                    int dstIdx = start + i;
+                    wsum[dstIdx] += w;
+                    acc[dstIdx] += segDry[i] * w;
+                }
+                doneSteps++;
+            }
+
+            int unpadOffset = wide ? border : 0;
+            var outCh = new float[N];
+            for (int i = 0; i < N; i++)
+            {
+                double ws = wsum[unpadOffset + i];
+                if (ws > 0) outCh[i] = (float)(acc[unpadOffset + i] / ws);
+            }
+            results[ch] = outCh;
+        }
+
+        return (results[0], results[1], provider);
+    }
 }
+
+public sealed record DereverbResult(
+    float[] DryStereo,
+    float[] RoomStereo,
+    string ExecutionProvider,
+    TimeSpan Elapsed);

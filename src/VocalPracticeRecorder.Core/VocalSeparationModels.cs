@@ -11,6 +11,8 @@ public enum VocalSeparationModelId
     MelRoformer,
     /// <summary>SCNet (ICASSP 2024, compact INT8->FP32 ONNX, 13 MB, MIT) — lightweight fast model for CPU/integrated GPU.</summary>
     Scnet,
+    /// <summary>anvuew BS-RoFormer room de-reverb (FP16 ONNX, 58 MB, GPL-3.0 on-demand) — extracts dry voice vs venue room reverb.</summary>
+    DereverbRoom,
 }
 
 public sealed record VocalSeparationModelSpec(
@@ -107,11 +109,40 @@ public static class VocalModelCatalog
         TotalSources: 4,
         PreferGpu: false); // Dual-path LSTMs run fast & reliably on CPU (verified against GPU)
 
+    public static readonly VocalSeparationModelSpec DereverbRoom = new(
+        Id: VocalSeparationModelId.DereverbRoom,
+        Key: "dereverb-room",
+        DisplayName: "Dereverb-Room 空间克隆（58 MB · 自动提取原唱现场混响）",
+        ShortLabel: "Dereverb-Room",
+        FileName: "dereverb-room.fp16.onnx",
+        ExpectedBytes: 60_241_089,
+        Sha256: "99797e086a71d1cb57d50f3b5be93dcb7c89c49d1537c60487a488a24aaee9ee",
+        DownloadUrls:
+        [
+            "https://huggingface.co/audiojs/dereverb-room/resolve/b4c2d14da9f2199099656195b06fd8253fd16e1d/dereverb-room.fp16.onnx",
+            "https://hf-mirror.com/audiojs/dereverb-room/resolve/b4c2d14da9f2199099656195b06fd8253fd16e1d/dereverb-room.fp16.onnx",
+        ],
+        SampleRate: 44100,
+        FftSize: 2048,
+        HopSize: 512,
+        UseHannWindow: true,
+        NormalizedStft: false,
+        StandardizeInput: false,
+        SegmentSamples: 384_000,
+        Frames: 751,
+        StepRatio: 0.5,
+        FadeRatio: 0.1,
+        VocalsSourceIndex: 0,
+        TotalSources: 1,
+        PreferGpu: true);
+
+    /// <summary>Backing-track vocal separation models shown in the separation preset selector.</summary>
     public static readonly VocalSeparationModelSpec[] All = [MelRoformer, Scnet];
 
     public static VocalSeparationModelSpec Get(VocalSeparationModelId id) => id switch
     {
         VocalSeparationModelId.Scnet => Scnet,
+        VocalSeparationModelId.DereverbRoom => DereverbRoom,
         _ => MelRoformer,
     };
 
@@ -119,6 +150,7 @@ public static class VocalModelCatalog
     {
         "mel-roformer" => MelRoformer,
         "scnet" => Scnet,
+        "dereverb-room" => DereverbRoom,
         _ => null,
     };
 }

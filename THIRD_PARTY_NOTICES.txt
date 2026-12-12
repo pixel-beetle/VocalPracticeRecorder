@@ -43,3 +43,9 @@ Optional AI Vocal Separation Models (downloaded on demand, never bundled):
    - Checkpoint: Music-Source-Separation-Training (https://github.com/ZFTurbo/Music-Source-Separation-Training)
    - ONNX export: audiojs (https://huggingface.co/audiojs/scnet)
    - License: MIT License
+
+9. anvuew/dereverb_room (BS-RoFormer Room De-Reverb, optional acoustic space cloning)
+   - Architecture: Band-Split RoFormer (arXiv:2309.02612)
+   - Weights: anvuew (https://huggingface.co/anvuew/dereverb_room)
+   - ONNX export: audiojs (https://huggingface.co/audiojs/dereverb-room)
+   - License: GNU General Public License v3.0 (GPLv3), downloaded on demand and never bundled.

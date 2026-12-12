@@ -122,38 +122,103 @@
                 </StackPanel>
             </DockPanel>
 
-            <!-- Tier 2b: Collapsible Alignment, Light Polish & Mic Channel Drawer (hidden by default) -->
+            <!-- Tier 2b: Collapsible Alignment, Space Polish & Mic Channel Drawer (hidden by default) -->
             <Border x:Name="TuneDrawer" Visibility="Collapsed" Margin="0,6,0,0" Padding="10,7" CornerRadius="6"
                     Background="{StaticResource SurfaceElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
-                <DockPanel LastChildFill="False">
-                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center"
-                                ToolTip="人声偏移：键盘 ← → ±10ms，Shift ±50ms">
-                        <Button Content="−50" Click="OnNudge" Tag="-50" Style="{StaticResource GhostToolButton}" Padding="7,0" />
-                        <Button Content="−10" Click="OnNudge" Tag="-10" Style="{StaticResource GhostToolButton}" Padding="7,0" Margin="3,0" />
-                        <TextBlock x:Name="OffsetText" Width="62" TextAlignment="Center" VerticalAlignment="Center" FontSize="13"
-                                   FontFamily="Consolas" Text="0 ms" />
-                        <Button Content="+10" Click="OnNudge" Tag="10" Style="{StaticResource GhostToolButton}" Padding="7,0" Margin="3,0" />
-                        <Button Content="+50" Click="OnNudge" Tag="50" Style="{StaticResource GhostToolButton}" Padding="7,0" />
-                        <Button Content="重新对齐" Click="OnAutoAlign" Style="{StaticResource GhostToolButton}" Margin="8,0,0,0"
-                                ToolTip="重新执行自动对齐" />
-                        <TextBlock x:Name="AlignBadge" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11.5"
-                                   Foreground="{StaticResource TextSecondaryBrush}" />
-                    </StackPanel>
+                <StackPanel>
+                    <DockPanel LastChildFill="False">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center"
+                                    ToolTip="人声偏移：键盘 ← → ±10ms，Shift ±50ms">
+                            <Button Content="−50" Click="OnNudge" Tag="-50" Style="{StaticResource GhostToolButton}" Padding="7,0" />
+                            <Button Content="−10" Click="OnNudge" Tag="-10" Style="{StaticResource GhostToolButton}" Padding="7,0" Margin="3,0" />
+                            <TextBlock x:Name="OffsetText" Width="62" TextAlignment="Center" VerticalAlignment="Center" FontSize="13"
+                                       FontFamily="Consolas" Text="0 ms" />
+                            <Button Content="+10" Click="OnNudge" Tag="10" Style="{StaticResource GhostToolButton}" Padding="7,0" Margin="3,0" />
+                            <Button Content="+50" Click="OnNudge" Tag="50" Style="{StaticResource GhostToolButton}" Padding="7,0" />
+                            <Button Content="重新对齐" Click="OnAutoAlign" Style="{StaticResource GhostToolButton}" Margin="8,0,0,0"
+                                    ToolTip="重新执行自动对齐" />
+                            <TextBlock x:Name="AlignBadge" VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11.5"
+                                       Foreground="{StaticResource TextSecondaryBrush}" />
+                        </StackPanel>
 
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                        <ToggleButton x:Name="PolishToggle" Style="{StaticResource SubtlePillToggle}" Click="OnTogglePolish"
-                                      Content="轻润色" Margin="0,0,10,0"
-                                      ToolTip="80Hz 去喷麦 + 轻度动态平滑 + 自然空间混响（默认关闭，试听与导出一致）" />
-                        <TextBlock Text="通道" VerticalAlignment="Center" FontSize="12"
-                                   Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,6,0" />
-                        <ComboBox x:Name="ChannelBox" MinWidth="102" Height="28" Padding="8,0,22,0"
-                                  VerticalContentAlignment="Center" FontSize="12" SelectionChanged="OnChannelChanged" ToolTip="麦克风输入通道">
-                            <ComboBoxItem Content="通道 1 (左)" />
-                            <ComboBoxItem Content="通道 2 (右)" />
-                            <ComboBoxItem Content="1+2 混合" />
-                        </ComboBox>
-                    </StackPanel>
-                </DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ToggleButton x:Name="PolishToggle" Style="{StaticResource SubtlePillToggle}" Click="OnTogglePolish"
+                                          Content="空间润色" Margin="0,0,10,0"
+                                          ToolTip="去喷麦 + 动态平滑 + 伴奏空间混响匹配（不改变音准，试听与导出一致）" />
+                            <TextBlock Text="通道" VerticalAlignment="Center" FontSize="12"
+                                       Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,6,0" />
+                            <ComboBox x:Name="ChannelBox" MinWidth="102" Height="28" Padding="8,0,22,0"
+                                      VerticalContentAlignment="Center" FontSize="12" SelectionChanged="OnChannelChanged" ToolTip="麦克风输入通道">
+                                <ComboBoxItem Content="通道 1 (左)" />
+                                <ComboBoxItem Content="通道 2 (右)" />
+                                <ComboBoxItem Content="1+2 混合" />
+                            </ComboBox>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- Sub-row: Acoustic Space Matching controls (visible only when 空间润色 is ON) -->
+                    <Border x:Name="SpaceRowBorder" Visibility="Collapsed" Margin="0,7,0,0" Padding="0,7,0,0"
+                            BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="0,1,0,0">
+                        <Grid>
+                            <!-- Space State 1: Normal ready controls -->
+                            <DockPanel x:Name="SpaceControlsPanel" LastChildFill="False">
+                                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="空间" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource VocalBrush}" Margin="0,0,8,0" />
+                                    <ComboBox x:Name="SpaceModeBox" Width="116" Height="28" Padding="10,0,26,0"
+                                              VerticalContentAlignment="Center" FontSize="12" SelectionChanged="OnSpaceModeChanged"
+                                              ToolTip="选择人声混响空间：自动匹配伴奏、或手动选棚录 / Live / 厅堂">
+                                        <ComboBoxItem Content="自动匹配" />
+                                        <ComboBoxItem Content="棚录" />
+                                        <ComboBoxItem Content="Live" />
+                                        <ComboBoxItem Content="厅堂" />
+                                    </ComboBox>
+                                    <Slider x:Name="SpaceAmountSlider" Width="136" Minimum="0" Maximum="100" TickFrequency="1"
+                                            IsSnapToTickEnabled="True" VerticalAlignment="Center" Margin="10,0,0,0"
+                                            Foreground="{DynamicResource VocalBrush}"
+                                            ValueChanged="OnSpaceAmountChanged" Thumb.DragStarted="OnSliderDragStarted"
+                                            ToolTip="空间融合度（0% 仅去喷麦压限 · 85% 自然融入 · 100% 完整现场空间）" />
+                                    <TextBlock x:Name="SpaceAmountText" Width="36" VerticalAlignment="Center" TextAlignment="Right"
+                                               FontFamily="Consolas" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}" Text="85%" />
+                                </StackPanel>
+
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock x:Name="SpaceSummaryText" VerticalAlignment="Center" FontSize="11.5"
+                                               Foreground="{StaticResource SubtleTextBrush}" Margin="0,0,8,0" />
+                                    <Button x:Name="CloneSpaceButton" Content="AI 克隆空间" Style="{StaticResource GhostToolButton}"
+                                            Click="OnCloneSpace"
+                                            ToolTip="本地 AI 提取原唱在演出现场的真实混响空间指纹（需 Dereverb-Room 58 MB，自动复用消原唱结果）" />
+                                </StackPanel>
+                            </DockPanel>
+
+                            <!-- Space State 2: First-time model download consent -->
+                            <DockPanel x:Name="SpaceSetupPanel" Visibility="Collapsed">
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                                    <Button Content="下载并克隆" Style="{StaticResource PrimaryButton}" Height="28" Padding="12,0" FontSize="12"
+                                            Click="OnSpaceConfirmDownload" />
+                                    <Button Content="取消" Style="{StaticResource GhostToolButton}" Margin="6,0,0,0" Click="OnSpaceDismissSetup" />
+                                </StackPanel>
+                                <TextBlock x:Name="SpaceSetupText" VerticalAlignment="Center" FontSize="12"
+                                           Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                            </DockPanel>
+
+                            <!-- Space State 3: Busy cloning venue space -->
+                            <DockPanel x:Name="SpaceBusyPanel" Visibility="Collapsed">
+                                <Button DockPanel.Dock="Right" Content="取消" Style="{StaticResource GhostToolButton}"
+                                        Margin="10,0,0,0" Click="OnSpaceCancelClone" />
+                                <Grid VerticalAlignment="Center">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <TextBlock x:Name="SpaceBusyText" Grid.Row="0" FontSize="12"
+                                               Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                    <ProgressBar x:Name="SpaceBusyProgress" Grid.Row="1" Height="4" Margin="0,5,0,0" Minimum="0" Maximum="1" />
+                                </Grid>
+                            </DockPanel>
+                        </Grid>
+                    </Border>
+                </StackPanel>
             </Border>
 
             <!-- Tier 2c: Collapsible AI Backing Vocal Suppression Drawer (hidden by default) -->

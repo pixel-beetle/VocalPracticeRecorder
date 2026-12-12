@@ -20,6 +20,7 @@ public partial class SettingsWindow : Window
     private bool _syncingColors;
     private bool _busy;
     private CancellationTokenSource? _modelDlCts;
+    private CancellationTokenSource? _dereverbDlCts;
     private TaskCompletionSource<MoveChoice>? _confirmTcs;
 
     /// <summary>True if the recordings location changed (library must be reloaded).</summary>
@@ -45,6 +46,7 @@ public partial class SettingsWindow : Window
         _loading = false;
         Refresh();
         RefreshModelStatus();
+        RefreshDereverbStatus();
         Closing += (_, e) =>
         {
             if (_busy) { e.Cancel = true; return; }
@@ -56,6 +58,7 @@ public partial class SettingsWindow : Window
                 return;
             }
             _modelDlCts?.Cancel();
+            _dereverbDlCts?.Cancel();
         };
     }
 
@@ -419,6 +422,111 @@ public partial class SettingsWindow : Window
         var id = SelectedSepModel;
         VocalModelStore.DeleteModel(id);
         RefreshModelStatus();
+    }
+
+    private void RefreshDereverbStatus()
+    {
+        var spec = VocalModelCatalog.DereverbRoom;
+        bool downloading = _dereverbDlCts != null;
+        bool installed = VocalModelStore.IsInstalled(VocalSeparationModelId.DereverbRoom);
+        string accel = VocalSeparator.IsDirectMlAvailable() ? "GPU DirectML 加速可用" : "CPU 模式";
+
+        DereverbImportButton.IsEnabled = !downloading;
+        DereverbDeleteButton.Visibility = !downloading && installed ? Visibility.Visible : Visibility.Collapsed;
+        DereverbDownloadBar.Visibility = downloading ? Visibility.Visible : Visibility.Collapsed;
+
+        if (downloading)
+        {
+            DereverbActionButton.Content = "取消";
+            DereverbActionButton.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (installed)
+        {
+            long bytes = VocalModelStore.GetInstalledBytes(VocalSeparationModelId.DereverbRoom);
+            DereverbActionButton.Visibility = Visibility.Collapsed;
+            DereverbStatusText.Text = $"✓ 已就绪（{FormatSize(bytes)}）· {accel}";
+            DereverbStatusText.ToolTip = VocalModelStore.GetModelPath(VocalSeparationModelId.DereverbRoom);
+        }
+        else
+        {
+            DereverbActionButton.Content = "下载";
+            DereverbActionButton.Visibility = Visibility.Visible;
+            DereverbStatusText.Text = $"未下载（约 {spec.SizeLabel}，用于提取原唱现场混响）· {accel}";
+            DereverbStatusText.ToolTip = VocalModelStore.DefaultModelsDir;
+        }
+    }
+
+    private async void OnDereverbAction(object sender, RoutedEventArgs e)
+    {
+        if (_dereverbDlCts != null)
+        {
+            _dereverbDlCts.Cancel();
+            return;
+        }
+
+        var spec = VocalModelCatalog.DereverbRoom;
+        _dereverbDlCts = new CancellationTokenSource();
+        var ct = _dereverbDlCts.Token;
+        DereverbDownloadBar.Value = 0;
+        DereverbStatusText.Text = $"准备下载 {spec.ShortLabel}…";
+        RefreshDereverbStatus();
+        try
+        {
+            var prog = new Progress<ModelDownloadProgress>(p =>
+            {
+                DereverbDownloadBar.Value = p.Fraction;
+                double done = p.BytesReceived / (1024.0 * 1024.0);
+                double total = Math.Max(done, p.TotalBytes / (1024.0 * 1024.0));
+                DereverbStatusText.Text = $"下载 {spec.ShortLabel}（{p.SourceLabel}）{done:0.0} / {total:0.0} MB…";
+            });
+            await VocalModelStore.EnsureDownloadedAsync(VocalSeparationModelId.DereverbRoom, prog, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Info("settings dereverb download cancelled");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("settings dereverb download", ex);
+            MessageBox.Show(this, ex.Message, "下载失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _dereverbDlCts?.Dispose();
+            _dereverbDlCts = null;
+            RefreshDereverbStatus();
+        }
+    }
+
+    private void OnDereverbImport(object sender, RoutedEventArgs e)
+    {
+        if (_dereverbDlCts != null) return;
+        var spec = VocalModelCatalog.DereverbRoom;
+        var dlg = new OpenFileDialog
+        {
+            Title = $"导入 {spec.ShortLabel} 模型文件（{spec.FileName}）",
+            Filter = "ONNX 模型 (*.onnx)|*.onnx|所有文件 (*.*)|*.*",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        try
+        {
+            VocalModelStore.ImportLocalFile(VocalSeparationModelId.DereverbRoom, dlg.FileName);
+            RefreshDereverbStatus();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("settings dereverb import", ex);
+            MessageBox.Show(this, ex.Message, "导入失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void OnDereverbDelete(object sender, RoutedEventArgs e)
+    {
+        if (_dereverbDlCts != null) return;
+        VocalModelStore.DeleteModel(VocalSeparationModelId.DereverbRoom);
+        RefreshDereverbStatus();
     }
 
     // ---------------- Appearance Colors ----------------

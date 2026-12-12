@@ -34,8 +34,8 @@
                     <ComboBox x:Name="CrfBox" Width="190" Height="30" Padding="10,0,26,0" VerticalContentAlignment="Center" Margin="8,0,0,0" SelectionChanged="OnQualityChanged" ToolTip="导出视频画质" />
                 </StackPanel>
 
-                <!-- AI Backing Vocal Separation Model -->
-                <TextBlock Text="伴奏消原唱 (AI)" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
+                <!-- Local AI Models (Vocal Separation + Room Space Cloning) -->
+                <TextBlock Text="本地 AI 模型" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
                 <Border Background="{StaticResource SurfaceElevatedBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
                         BorderThickness="1" CornerRadius="6" Padding="12,10">
                     <StackPanel>
@@ -53,6 +53,24 @@
                         <ProgressBar x:Name="ModelDownloadBar" Height="4" Margin="0,8,0,0" Minimum="0" Maximum="1" Visibility="Collapsed" />
                         <TextBlock x:Name="ModelStatusText" Margin="0,6,0,0" Foreground="{StaticResource SubtleTextBrush}"
                                    FontSize="11.5" TextTrimming="CharacterEllipsis" />
+
+                        <Rectangle Height="1" Fill="{StaticResource BorderSubtleBrush}" Margin="0,10,0,10" />
+
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+                                <Button x:Name="DereverbActionButton" Content="下载" Style="{StaticResource GhostToolButton}" Height="28" Click="OnDereverbAction" />
+                                <Button x:Name="DereverbImportButton" Content="导入…" Style="{StaticResource GhostToolButton}" Height="28" Margin="6,0,0,0"
+                                        Click="OnDereverbImport" ToolTip="从本地导入 dereverb-room.fp16.onnx 文件" />
+                                <Button x:Name="DereverbDeleteButton" Content="删除" Style="{StaticResource GhostToolButton}" Height="28" Margin="6,0,0,0"
+                                        Click="OnDereverbDelete" Visibility="Collapsed" ToolTip="删除本地模型缓存以释放磁盘空间" />
+                            </StackPanel>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="空间克隆 · Dereverb-Room（58 MB）" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                <TextBlock x:Name="DereverbStatusText" Margin="0,2,0,0" Foreground="{StaticResource SubtleTextBrush}"
+                                           FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </DockPanel>
+                        <ProgressBar x:Name="DereverbDownloadBar" Height="4" Margin="0,6,0,0" Minimum="0" Maximum="1" Visibility="Collapsed" />
                     </StackPanel>
                 </Border>
 

@@ -20,6 +20,7 @@ public partial class EditorView : UserControl
     private readonly PlaybackEngine _engine;
     private readonly DispatcherTimer _uiTimer;
     private readonly DispatcherTimer _saveTimer;
+    private readonly DispatcherTimer _spaceRenderTimer;
     private readonly Stack<EditState> _undo = new();
     private bool _loading = true;
     private bool _videoPlaying;
@@ -30,6 +31,7 @@ public partial class EditorView : UserControl
     private CancellationTokenSource? _pitchCts;
     private CancellationTokenSource? _inspectCts;
     private CancellationTokenSource? _sepCts;
+    private CancellationTokenSource? _spaceCts;
     private BackingSeparationMeta? _backingSepMeta;
     private string? _snapshotSepMetaOverride;
     private VocalPitchTrack? _pitchTrack;
@@ -60,6 +62,8 @@ public partial class EditorView : UserControl
         BackingSuppressSlider.Value = Math.Round(Math.Clamp(s.Edit.BackingVocalSuppress, 0, 1) * 100);
         _backingSepMeta = BackingSeparationCache.ReadMeta(s);
         PolishToggle.IsChecked = s.Edit.VocalPolish;
+        SpaceModeBox.SelectedIndex = (int)s.Edit.SpaceMode;
+        SpaceAmountSlider.Value = Math.Round(Math.Clamp(s.Edit.SpaceAmount, 0, 1) * 100);
         PitchOverlayToggle.IsChecked = settings.EditorPitchOverlay;
         Timeline.ShowPitchOverlay = settings.EditorPitchOverlay;
         EditorQualityMirror.ConfigurePersistence(settings.Persist);
@@ -96,10 +100,19 @@ public partial class EditorView : UserControl
         _uiTimer.Start();
         _saveTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(600), DispatcherPriority.Background, (_, _) => SaveNow(), Dispatcher);
         _saveTimer.Stop();
+        _spaceRenderTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(90), DispatcherPriority.Background, (sender, _) =>
+        {
+            (sender as DispatcherTimer)?.Stop();
+            if (_s.Edit.VocalPolish) _engine.PreparePolishAsync();
+        }, Dispatcher);
+        _spaceRenderTimer.Stop();
 
         Seek(s.Edit.TrimStart);
         SetQualityMirror(settings.EditorQualityOpen, save: false);
         UpdateTexts();
+        RefreshSpaceUi();
+        if (s.Edit.VocalPolish && s.Edit.SpaceMode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
+            EnsureAutoSpaceAnalyzedAsync();
         _loading = false;
         Loaded += (_, _) => Focus();
     }
@@ -200,8 +213,11 @@ public partial class EditorView : UserControl
         BackingMute.IsChecked = _s.Edit.BackingMuted;
         BackingSuppressSlider.Value = Math.Round(Math.Clamp(_s.Edit.BackingVocalSuppress, 0, 1) * 100);
         PolishToggle.IsChecked = _s.Edit.VocalPolish;
-        if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(_s.Edit.MicChannel);
+        SpaceModeBox.SelectedIndex = (int)_s.Edit.SpaceMode;
+        SpaceAmountSlider.Value = Math.Round(Math.Clamp(_s.Edit.SpaceAmount, 0, 1) * 100);
+        if (_s.Edit.VocalPolish) _engine.PreparePolishAsync();
         _loading = false;
+        RefreshSpaceUi();
         Timeline.SetVocalPeaks(new Peaks(_audio.MicMono(_s.Edit.MicChannel)));
         StartPitchAnalysis(_s.Edit.MicChannel);
         MarkDirty();
@@ -570,6 +586,13 @@ public partial class EditorView : UserControl
             _backingSepMeta = BackingSeparationCache.ReadMeta(_s);
             Log.Info($"backing-sep {_s.Id}: model={spec.Key} provider={res.ExecutionProvider} elapsed={res.Elapsed.TotalSeconds:0.1}s");
 
+            // If space polish is in Auto mode and not yet AI-cloned, sharpen the DSP room estimate using the fresh isolated vocals!
+            if (_s.Edit.VocalPolish && _s.Edit.SpaceMode == VocalSpaceMode.Auto && _audio.BackingSpace?.Source != "ai-clone")
+            {
+                _audio.BackingSpace = null;
+                EnsureAutoSpaceAnalyzedAsync();
+            }
+
             // First time separation finishes with 0% suppression -> default to 100% so the user immediately hears the result.
             if (!BackingVocalBlender.IsActive(_s.Edit.BackingVocalSuppress))
             {
@@ -629,7 +652,7 @@ public partial class EditorView : UserControl
         BeginEdit();
         _s.Edit.MicChannel = (MicChannel)ChannelBox.SelectedIndex;
         Timeline.SetVocalPeaks(new Peaks(_audio.MicMono(_s.Edit.MicChannel)));
-        if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(_s.Edit.MicChannel);
+        if (_s.Edit.VocalPolish) _engine.PreparePolishAsync();
         StartPitchAnalysis(_s.Edit.MicChannel);
         if (_qualityOpen) StartInspectorAnalysis();
         MarkDirty();
@@ -640,9 +663,214 @@ public partial class EditorView : UserControl
         if (_loading) return;
         BeginEdit();
         _s.Edit.VocalPolish = PolishToggle.IsChecked == true;
-        if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(_s.Edit.MicChannel);
+        if (_s.Edit.VocalPolish)
+        {
+            if (_s.Edit.SpaceMode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
+                EnsureAutoSpaceAnalyzedAsync();
+            else
+                _engine.PreparePolishAsync();
+        }
+        RefreshSpaceUi();
         MarkDirty();
         Focus();
+    }
+
+    // ---------- Acoustic Space Matching & Local AI Room Cloning ----------
+
+    private void EnsureAutoSpaceAnalyzedAsync()
+    {
+        var ch = _s.Edit.MicChannel;
+        _ = Task.Run(() =>
+        {
+            var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, VocalSpaceMode.Auto, _audio.BackingSpace);
+            _audio.BackingSpace = profile;
+            BackingSpaceCache.Save(_s, profile);
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_s.Edit.VocalPolish) _engine.PreparePolishAsync(force: true);
+                RefreshSpaceUi();
+                UpdateTexts();
+            });
+        });
+    }
+
+    private void OnSpaceModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || SpaceModeBox.SelectedIndex < 0) return;
+        BeginEdit();
+        _s.Edit.SpaceMode = (VocalSpaceMode)SpaceModeBox.SelectedIndex;
+        if (_s.Edit.VocalPolish)
+        {
+            if (_s.Edit.SpaceMode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
+                EnsureAutoSpaceAnalyzedAsync();
+            else
+                _engine.PreparePolishAsync();
+        }
+        RefreshSpaceUi();
+        MarkDirty();
+    }
+
+    private void OnSpaceAmountChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_loading) return;
+        _s.Edit.SpaceAmount = Math.Clamp(SpaceAmountSlider.Value / 100.0, 0.0, 1.0);
+        SpaceAmountText.Text = $"{Math.Round(SpaceAmountSlider.Value):0}%";
+        if (_s.Edit.VocalPolish)
+        {
+            _spaceRenderTimer.Stop();
+            _spaceRenderTimer.Start();
+        }
+        MarkDirty();
+    }
+
+    private void RefreshSpaceUi()
+    {
+        bool polishOn = _s.Edit.VocalPolish;
+        SpaceRowBorder.Visibility = polishOn ? Visibility.Visible : Visibility.Collapsed;
+        if (!polishOn) return;
+
+        SpaceAmountText.Text = $"{Math.Round(Math.Clamp(_s.Edit.SpaceAmount, 0, 1) * 100):0}%";
+
+        if (_spaceCts != null)
+        {
+            SpaceControlsPanel.Visibility = Visibility.Collapsed;
+            SpaceSetupPanel.Visibility = Visibility.Collapsed;
+            SpaceBusyPanel.Visibility = Visibility.Visible;
+            return;
+        }
+        if (SpaceSetupPanel.Visibility == Visibility.Visible) return;
+
+        SpaceControlsPanel.Visibility = Visibility.Visible;
+        SpaceBusyPanel.Visibility = Visibility.Collapsed;
+
+        bool isAuto = _s.Edit.SpaceMode == VocalSpaceMode.Auto;
+        CloneSpaceButton.Visibility = isAuto ? Visibility.Visible : Visibility.Collapsed;
+
+        AcousticSpaceProfile? profile = isAuto
+            ? _audio.BackingSpace
+            : AcousticSpaceProfile.FromPreset(_s.Edit.SpaceMode);
+
+        if (profile != null)
+        {
+            SpaceSummaryText.Text = profile.CompactSummary;
+            SpaceSummaryText.ToolTip =
+                $"RT60 低/中/高：{profile.Rt60LowSec:0.0}s / {profile.Rt60MidSec:0.0}s / {profile.Rt60HighSec:0.0}s\n" +
+                $"预延迟 {profile.PreDelayMs:0}ms · 湿声 {profile.WetMix * 100:0}% · 声场宽度 {profile.StereoWidth * 100:0}%";
+            CloneSpaceButton.Content = profile.Source == "ai-clone" ? "重新克隆" : "AI 克隆空间";
+        }
+        else
+        {
+            SpaceSummaryText.Text = "分析伴奏空间中…";
+            SpaceSummaryText.ToolTip = null;
+            CloneSpaceButton.Content = "AI 克隆空间";
+        }
+    }
+
+    private void OnCloneSpace(object sender, RoutedEventArgs e)
+    {
+        if (_spaceCts != null) return;
+        bool needDereverb = !VocalModelStore.IsInstalled(VocalSeparationModelId.DereverbRoom);
+        bool needSep = _audio.BackingInstStereo == null && !VocalModelStore.IsInstalled(_settings.SeparationModel);
+        if (needDereverb || needSep)
+        {
+            var sepSpec = VocalModelCatalog.Get(_settings.SeparationModel);
+            SpaceSetupText.Text = needSep && needDereverb
+                ? $"首次 AI 克隆需下载 Dereverb-Room（58 MB）与 {sepSpec.ShortLabel}（{sepSpec.SizeLabel}）"
+                : needDereverb
+                    ? "首次 AI 克隆需下载 Dereverb-Room 模型（58 MB，仅下载一次）"
+                    : $"首次提取原唱需下载 {sepSpec.ShortLabel} 模型（{sepSpec.SizeLabel}，仅下载一次）";
+            SpaceControlsPanel.Visibility = Visibility.Collapsed;
+            SpaceBusyPanel.Visibility = Visibility.Collapsed;
+            SpaceSetupPanel.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _ = RunSpaceCloneAsync();
+        }
+        Focus();
+    }
+
+    private void OnSpaceConfirmDownload(object sender, RoutedEventArgs e)
+    {
+        SpaceSetupPanel.Visibility = Visibility.Collapsed;
+        _ = RunSpaceCloneAsync();
+        Focus();
+    }
+
+    private void OnSpaceDismissSetup(object sender, RoutedEventArgs e)
+    {
+        SpaceSetupPanel.Visibility = Visibility.Collapsed;
+        RefreshSpaceUi();
+        Focus();
+    }
+
+    private void OnSpaceCancelClone(object sender, RoutedEventArgs e)
+    {
+        _spaceCts?.Cancel();
+        Focus();
+    }
+
+    private async Task RunSpaceCloneAsync()
+    {
+        if (_spaceCts != null) return;
+        _spaceCts = new CancellationTokenSource();
+        var ct = _spaceCts.Token;
+
+        SpaceControlsPanel.Visibility = Visibility.Collapsed;
+        SpaceSetupPanel.Visibility = Visibility.Collapsed;
+        SpaceBusyPanel.Visibility = Visibility.Visible;
+        SpaceBusyProgress.Value = 0;
+        SpaceBusyText.Text = "准备 AI 空间克隆…";
+
+        try
+        {
+            var prog = new Progress<SpaceCloneProgress>(p =>
+            {
+                SpaceBusyProgress.Value = Math.Clamp(p.Fraction, 0, 1);
+                SpaceBusyText.Text = string.IsNullOrEmpty(p.Detail) ? p.Stage : $"{p.Stage} · {p.Detail}";
+            });
+
+            var res = await BackingSpaceAnalyzer.CloneVenueSpaceAsync(_s, _audio, _settings.SeparationModel, prog, ct);
+            ct.ThrowIfCancellationRequested();
+
+            _audio.BackingSpace = res.Profile;
+            Log.Info($"space-clone {_s.Id}: ai={res.UsedAiClone} {res.Profile.CompactSummary} (rt={res.Profile.Rt60MidSec:0.2}s wet={res.Profile.WetMix:0.2})");
+            if (_s.Edit.VocalPolish)
+                _engine.PreparePolishAsync(force: true);
+            UpdateTexts();
+        }
+        catch (OperationCanceledException)
+        {
+            Log.Info($"space-clone {_s.Id}: cancelled");
+        }
+        catch (Exception ex)
+        {
+            Log.Error("space-clone", ex);
+            MessageBox.Show(Window.GetWindow(this), ex.Message, "AI 克隆空间失败", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _spaceCts.Dispose();
+            _spaceCts = null;
+            SpaceSetupPanel.Visibility = Visibility.Collapsed;
+            RefreshSpaceUi();
+        }
+    }
+
+    internal void SetSpacePolishForSnapshot(AcousticSpaceProfile profile, double amountPercent = 85)
+    {
+        _audio.BackingSpace = profile;
+        _loading = true;
+        _s.Edit.VocalPolish = true;
+        _s.Edit.SpaceMode = VocalSpaceMode.Auto;
+        _s.Edit.SpaceAmount = Math.Clamp(amountPercent / 100.0, 0, 1);
+        PolishToggle.IsChecked = true;
+        SpaceModeBox.SelectedIndex = 0;
+        SpaceAmountSlider.Value = amountPercent;
+        _loading = false;
+        SetTuneDrawerOpen(true);
+        RefreshSpaceUi();
+        UpdateTexts();
     }
 
     private void OnTogglePitchOverlay(object sender, RoutedEventArgs e)
@@ -909,15 +1137,19 @@ public partial class EditorView : UserControl
             var ct = _exportCts.Token;
             if (_s.Edit.VocalPolish)
             {
-                ExportText.Text = "人声润色中…";
+                ExportText.Text = "空间润色渲染中…";
                 tempPolishWav = Path.Combine(Path.GetTempPath(), $"vpr-polish-{Guid.NewGuid():N}.wav");
                 var mono = _audio.MicMono(_s.Edit.MicChannel);
+                var mode = _s.Edit.SpaceMode;
+                double amt = Math.Clamp(_s.Edit.SpaceAmount, 0, 1);
                 await Task.Run(() =>
                 {
+                    var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, mode, _audio.BackingSpace);
+                    if (mode == VocalSpaceMode.Auto && _audio.BackingSpace == null) _audio.BackingSpace = profile;
                     if (kind == ExportKind.DryVocal)
-                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessMono(mono, SessionAudio.Rate), SessionAudio.Rate, 1);
+                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessMono(mono, SessionAudio.Rate, profile, amt), SessionAudio.Rate, 1);
                     else
-                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessStereo(mono, SessionAudio.Rate), SessionAudio.Rate, 2);
+                        VocalPolish.WriteWavFloat32(tempPolishWav, VocalPolish.ProcessStereo(mono, SessionAudio.Rate, profile, amt), SessionAudio.Rate, 2);
                 }, ct);
             }
 
@@ -1052,11 +1284,13 @@ public partial class EditorView : UserControl
     public void Shutdown()
     {
         _uiTimer.Stop();
+        _spaceRenderTimer.Stop();
         if (_saveTimer.IsEnabled) SaveNow();
         _exportCts?.Cancel();
         _pitchCts?.Cancel();
         _inspectCts?.Cancel();
         _sepCts?.Cancel();
+        _spaceCts?.Cancel();
         _engine.Dispose();
         Video.Stop();
         Video.Close();

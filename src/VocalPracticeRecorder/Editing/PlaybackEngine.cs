@@ -22,7 +22,8 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
     private volatile bool _playing;
     private long _endSample;
     private volatile float[]? _polishedStereo;
-    private MicChannel _polishedChannel;
+    private string? _polishedKey;
+    private int _polishGen;
     private readonly object _polishLock = new();
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(Rate, 2);
@@ -34,7 +35,7 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
     {
         _s = s;
         _audio = audio;
-        if (s.Edit.VocalPolish) PreparePolishAsync(s.Edit.MicChannel);
+        if (s.Edit.VocalPolish) PreparePolishAsync();
         try
         {
             using var en = new MMDeviceEnumerator();
@@ -79,17 +80,43 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         Seek(heard);
     }
 
-    /// <summary>Pre-renders the polished stereo vocal off the audio thread so preview matches export bit-for-bit with zero seek clicks.</summary>
-    public void PreparePolishAsync(MicChannel ch)
+    private string CurrentPolishKey()
     {
-        if (_polishedStereo != null && _polishedChannel == ch) return;
+        var e = _s.Edit;
+        var sp = _audio.BackingSpace;
+        string spSig = sp == null ? "none" : $"{sp.Source}:{sp.Rt60MidSec:0.00}:{sp.WetMix:0.000}:{sp.PreDelayMs:0.0}";
+        return $"{e.MicChannel}|{e.SpaceMode}|{Math.Round(Math.Clamp(e.SpaceAmount, 0, 1) * 100):0}|{spSig}";
+    }
+
+    /// <summary>
+    /// Pre-renders the polished + space-matched stereo vocal off the audio thread so preview matches export
+    /// bit-for-bit with zero seek clicks. Latest generation always wins cleanly during rapid slider drags.
+    /// </summary>
+    public void PreparePolishAsync(bool force = false)
+    {
+        string key = CurrentPolishKey();
+        if (!force && _polishedStereo != null && _polishedKey == key) return;
+        int gen = Interlocked.Increment(ref _polishGen);
+        var ch = _s.Edit.MicChannel;
+        var mode = _s.Edit.SpaceMode;
+        double amt = Math.Clamp(_s.Edit.SpaceAmount, 0.0, 1.0);
+        var cachedSpace = _audio.BackingSpace;
+
         _ = Task.Run(() =>
         {
+            var profile = BackingSpaceAnalyzer.ResolveForSession(_s, _audio, mode, cachedSpace);
+            if (mode == VocalSpaceMode.Auto && _audio.BackingSpace == null)
+                _audio.BackingSpace = profile;
+            if (gen != Volatile.Read(ref _polishGen)) return;
+
             var mono = _audio.MicMono(ch);
-            var processed = VocalPolish.ProcessStereo(mono, Rate);
+            var processed = VocalPolish.ProcessStereo(mono, Rate, profile, amt);
+            if (gen != Volatile.Read(ref _polishGen)) return;
+
             lock (_polishLock)
             {
-                _polishedChannel = ch;
+                if (gen != Volatile.Read(ref _polishGen)) return;
+                _polishedKey = CurrentPolishKey();
                 _polishedStereo = processed;
             }
         });
@@ -108,8 +135,8 @@ public sealed class PlaybackEngine : ISampleProvider, IDisposable
         float vg = (float)Math.Pow(10, e.VocalGainDb / 20);
         float bg = e.BackingMuted ? 0f : (float)Math.Pow(10, e.BackingGainDb / 20);
         var vocal = _audio.MicMono(e.MicChannel);
-        float[]? polished = e.VocalPolish && _polishedChannel == e.MicChannel ? _polishedStereo : null;
-        if (e.VocalPolish && polished == null) PreparePolishAsync(e.MicChannel);
+        float[]? polished = e.VocalPolish ? _polishedStereo : null;
+        if (e.VocalPolish && polished == null) PreparePolishAsync();
         var back = _audio.BackingStereo;
         var backInst = _audio.BackingInstStereo;
         var (origBackWd, instBackWd) = BackingVocalBlender.Weights(e.BackingVocalSuppress);

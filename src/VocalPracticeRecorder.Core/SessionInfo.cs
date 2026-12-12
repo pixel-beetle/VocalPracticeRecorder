@@ -53,8 +53,12 @@ public sealed class EditState
     public bool BackingMuted { get; set; }
     /// <summary>AI backing vocal suppression amount in [0, 1] (0 = original backing, 1 = pure instrumental).</summary>
     public double BackingVocalSuppress { get; set; }
-    /// <summary>Optional light vocal polish (HPF + gentle compression + subtle natural reverb); off by default.</summary>
+    /// <summary>Optional light vocal polish + acoustic space matching; off by default.</summary>
     public bool VocalPolish { get; set; }
+    /// <summary>Acoustic space mode when <see cref="VocalPolish"/> is enabled (Auto matches backing room).</summary>
+    public VocalSpaceMode SpaceMode { get; set; } = VocalSpaceMode.Auto;
+    /// <summary>Acoustic space blend amount in [0, 1] when <see cref="VocalPolish"/> is enabled.</summary>
+    public double SpaceAmount { get; set; } = 0.85;
     public MicChannel MicChannel { get; set; } = MicChannel.Left;
     public AlignMode AlignMode { get; set; } = AlignMode.None;
     public double? AutoDelayMs { get; set; }

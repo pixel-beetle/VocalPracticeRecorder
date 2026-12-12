@@ -23,6 +23,17 @@ public sealed class SessionAudio
         set => _backingInstStereo = value;
     }
 
+    private volatile AcousticSpaceProfile? _backingSpace;
+    /// <summary>
+    /// Cached acoustic space fingerprint of the backing track (AI-cloned or DSP-analyzed),
+    /// shared across preview, export, and split takes in the same folder.
+    /// </summary>
+    public AcousticSpaceProfile? BackingSpace
+    {
+        get => _backingSpace;
+        set => _backingSpace = value;
+    }
+
     private float[]? _micMono;
     private MicChannel _micMonoChannel;
 
@@ -60,6 +71,7 @@ public sealed class SessionAudio
             MicChannels = micCh,
             BackingStereo = backing,
             BackingInstStereo = inst,
+            BackingSpace = BackingSpaceCache.TryLoad(s),
         };
     }
 
